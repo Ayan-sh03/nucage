@@ -1,0 +1,175 @@
+[
+ {
+  "id": "pr_triage",
+  "prompt": "In acme/api, list the 5 most recently updated open, non-draft pull requests. Return only number, title and author.",
+  "direct_calls": [
+   {
+    "tool": "list_prs",
+    "args": {
+     "repo": "acme/api",
+     "state": "open"
+    }
+   }
+  ],
+  "nu_script": "github list-prs --repo acme/api --state open | where draft == false | sort-by updated_at --reverse | first 5 | select number title author",
+  "js_script": "const prs = await tools.github.list_prs({ repo: \"acme/api\", state: \"open\" });\nreturn prs.filter(p => !p.draft)\n  .sort((a, b) => b.updated_at.localeCompare(a.updated_at))\n  .slice(0, 5)\n  .map(({ number, title, author }) => ({ number, title, author }));",
+  "expected": [
+   {
+    "number": 515,
+    "title": "Add trace propagation",
+    "author": "judy"
+   },
+   {
+    "number": 506,
+    "title": "Rewrite cache layer with LRU",
+    "author": "heidi"
+   },
+   {
+    "number": 517,
+    "title": "Add structured logging middleware",
+    "author": "dave"
+   },
+   {
+    "number": 521,
+    "title": "Add cursor pagination to list endpoints",
+    "author": "judy"
+   },
+   {
+    "number": 524,
+    "title": "Optimize table serialization",
+    "author": "alice"
+   }
+  ]
+ },
+ {
+  "id": "count_bugs",
+  "prompt": "Count the open issues labeled 'bug' across all three repos.",
+  "direct_calls": [
+   {
+    "tool": "list_issues",
+    "args": {
+     "repo": "acme/api",
+     "state": "open",
+     "label": "bug"
+    }
+   },
+   {
+    "tool": "list_issues",
+    "args": {
+     "repo": "acme/web",
+     "state": "open",
+     "label": "bug"
+    }
+   },
+   {
+    "tool": "list_issues",
+    "args": {
+     "repo": "beta/worker",
+     "state": "open",
+     "label": "bug"
+    }
+   }
+  ],
+  "nu_script": "let a = (github list-issues --repo acme/api --state open --label bug)\nlet b = (github list-issues --repo acme/web --state open --label bug)\nlet c = (github list-issues --repo beta/worker --state open --label bug)\n$a | append $b | append $c | length",
+  "js_script": "const repos = [\"acme/api\", \"acme/web\", \"beta/worker\"];\nconst all = [];\nfor (const repo of repos) all.push(...await tools.github.list_issues({ repo, state: \"open\", label: \"bug\" }));\nreturn all.length;",
+  "expected": 7
+ },
+ {
+  "id": "top_committer",
+  "prompt": "Across all three repos, return the login of the user with the most commits and their commit count.",
+  "direct_calls": [
+   {
+    "tool": "list_commits",
+    "args": {
+     "repo": "acme/api"
+    }
+   },
+   {
+    "tool": "list_commits",
+    "args": {
+     "repo": "acme/web"
+    }
+   },
+   {
+    "tool": "list_commits",
+    "args": {
+     "repo": "beta/worker"
+    }
+   }
+  ],
+  "nu_script": "[ (github list-commits --repo acme/api) (github list-commits --repo acme/web) (github list-commits --repo beta/worker) ]\n| flatten | group-by author | transpose user commits\n| each { |r| { user: $r.user, commits: ($r.commits | length) } }\n| sort-by commits --reverse | first",
+  "js_script": "const repos = [\"acme/api\", \"acme/web\", \"beta/worker\"];\nconst counts = {};\nfor (const repo of repos) for (const c of await tools.github.list_commits({ repo })) counts[c.author] = (counts[c.author] || 0) + 1;\nconst [user, commits] = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];\nreturn { user, commits };",
+  "expected": {
+   "user": "heidi",
+   "commits": 17
+  }
+ },
+ {
+  "id": "latest_release",
+  "prompt": "Return the latest stable (non-prerelease) release of acme/api: tag, name and author.",
+  "direct_calls": [
+   {
+    "tool": "list_releases",
+    "args": {
+     "repo": "acme/api"
+    }
+   }
+  ],
+  "nu_script": "github list-releases --repo acme/api | where prerelease == false | sort-by published_at --reverse | first | select tag name author",
+  "js_script": "const rels = await tools.github.list_releases({ repo: \"acme/api\" });\nconst r = rels.filter(x => !x.prerelease).sort((a, b) => b.published_at.localeCompare(a.published_at))[0];\nreturn { tag: r.tag, name: r.name, author: r.author };",
+  "expected": {
+   "tag": "v2.1.0",
+   "name": "acme/api v2.1.0",
+   "author": "alice"
+  }
+ },
+ {
+  "id": "code_search",
+  "prompt": "Search the code index for 'rate limit' and return the distinct repo names that contain a match, sorted.",
+  "direct_calls": [
+   {
+    "tool": "search_code",
+    "args": {
+     "query": "rate limit"
+    }
+   }
+  ],
+  "nu_script": "github search-code --query \"rate limit\" | get repo | uniq | sort",
+  "js_script": "const hits = await tools.github.search_code({ query: \"rate limit\" });\nreturn [...new Set(hits.map(h => h.repo))].sort();",
+  "expected": [
+   "acme/api",
+   "acme/web",
+   "beta/worker"
+  ]
+ },
+ {
+  "id": "busiest_repo",
+  "prompt": "Which of the three repos has the most open issues? Return repo and open_issues.",
+  "direct_calls": [
+   {
+    "tool": "repo_stats",
+    "args": {
+     "repo": "acme/api"
+    }
+   },
+   {
+    "tool": "repo_stats",
+    "args": {
+     "repo": "acme/web"
+    }
+   },
+   {
+    "tool": "repo_stats",
+    "args": {
+     "repo": "beta/worker"
+    }
+   }
+  ],
+  "nu_script": "[ (github repo-stats --repo acme/api) (github repo-stats --repo acme/web) (github repo-stats --repo beta/worker) ]\n| sort-by open_issues --reverse | first | select repo open_issues",
+  "js_script": "const repos = [\"acme/api\", \"acme/web\", \"beta/worker\"];\nconst stats = [];\nfor (const repo of repos) stats.push(await tools.github.repo_stats({ repo }));\nstats.sort((a, b) => b.open_issues - a.open_issues);\nreturn { repo: stats[0].repo, open_issues: stats[0].open_issues };",
+  "expected": {
+   "repo": "acme/web",
+   "open_issues": 18
+  }
+ }
+]

@@ -1,0 +1,3374 @@
+{
+ "repos": [
+  "acme/api",
+  "acme/web",
+  "beta/worker"
+ ],
+ "users": [
+  {
+   "login": "alice",
+   "name": "Alice Zhang",
+   "team": "Platform",
+   "followers": 659,
+   "location": "Berlin"
+  },
+  {
+   "login": "bob",
+   "name": "Bob Miller",
+   "team": "API",
+   "followers": 30,
+   "location": "Remote"
+  },
+  {
+   "login": "carol",
+   "name": "Carol Singh",
+   "team": "Frontend",
+   "followers": 286,
+   "location": "Lisbon"
+  },
+  {
+   "login": "dave",
+   "name": "Dave Okafor",
+   "team": "Infra",
+   "followers": 233,
+   "location": "Lisbon"
+  },
+  {
+   "login": "erin",
+   "name": "Erin Park",
+   "team": "API",
+   "followers": 759,
+   "location": "Berlin"
+  },
+  {
+   "login": "frank",
+   "name": "Frank Liu",
+   "team": "Frontend",
+   "followers": 697,
+   "location": "Remote"
+  },
+  {
+   "login": "grace",
+   "name": "Grace Kim",
+   "team": "Data",
+   "followers": 563,
+   "location": "Berlin"
+  },
+  {
+   "login": "heidi",
+   "name": "Heidi Novak",
+   "team": "Infra",
+   "followers": 609,
+   "location": "Seoul"
+  },
+  {
+   "login": "ivan",
+   "name": "Ivan Petrov",
+   "team": "Security",
+   "followers": 37,
+   "location": "Berlin"
+  },
+  {
+   "login": "judy",
+   "name": "Judy Alvarez",
+   "team": "Docs",
+   "followers": 100,
+   "location": "Lisbon"
+  }
+ ],
+ "issues": [
+  {
+   "repo": "acme/api",
+   "number": 101,
+   "title": "Webhook retries duplicate events",
+   "state": "open",
+   "labels": [],
+   "author": "heidi",
+   "assignee": "judy",
+   "created_at": "2026-09-07",
+   "updated_at": "2026-11-21",
+   "comments": 8,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 102,
+   "title": "Docs: pagination example is wrong",
+   "state": "open",
+   "labels": [
+    "docs",
+    "good first issue"
+   ],
+   "author": "frank",
+   "assignee": "frank",
+   "created_at": "2026-03-07",
+   "updated_at": "2026-10-04",
+   "comments": 19,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 103,
+   "title": "Improve table rendering on narrow screens",
+   "state": "closed",
+   "labels": [
+    "security",
+    "bug"
+   ],
+   "author": "frank",
+   "assignee": "judy",
+   "created_at": "2026-07-03",
+   "updated_at": "2026-11-10",
+   "comments": 6,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 104,
+   "title": "Slow response for large workspaces",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "heidi",
+   "assignee": null,
+   "created_at": "2026-02-28",
+   "updated_at": "2026-09-28",
+   "comments": 11,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 106,
+   "title": "Docs: pagination example is wrong",
+   "state": "open",
+   "labels": [
+    "enhancement"
+   ],
+   "author": "carol",
+   "assignee": "ivan",
+   "created_at": "2026-05-23",
+   "updated_at": "2026-11-21",
+   "comments": 23,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 107,
+   "title": "Rate limit headers are missing on 429",
+   "state": "open",
+   "labels": [
+    "performance",
+    "docs"
+   ],
+   "author": "alice",
+   "assignee": "frank",
+   "created_at": "2026-09-08",
+   "updated_at": "2026-11-11",
+   "comments": 12,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 108,
+   "title": "Incorrect timezone in audit log",
+   "state": "closed",
+   "labels": [
+    "security"
+   ],
+   "author": "heidi",
+   "assignee": "carol",
+   "created_at": "2026-06-07",
+   "updated_at": "2026-11-16",
+   "comments": 8,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 109,
+   "title": "Type error in webhook handler",
+   "state": "closed",
+   "labels": [
+    "good first issue"
+   ],
+   "author": "carol",
+   "assignee": "ivan",
+   "created_at": "2026-07-19",
+   "updated_at": "2026-10-12",
+   "comments": 15,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 110,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "open",
+   "labels": [],
+   "author": "grace",
+   "assignee": "grace",
+   "created_at": "2026-03-21",
+   "updated_at": "2026-09-26",
+   "comments": 19,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 113,
+   "title": "Webhook retries duplicate events",
+   "state": "closed",
+   "labels": [
+    "security"
+   ],
+   "author": "frank",
+   "assignee": "bob",
+   "created_at": "2026-01-22",
+   "updated_at": "2026-11-04",
+   "comments": 9,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 114,
+   "title": "Slow response for large workspaces",
+   "state": "closed",
+   "labels": [
+    "bug",
+    "docs"
+   ],
+   "author": "erin",
+   "assignee": null,
+   "created_at": "2026-09-25",
+   "updated_at": "2026-09-17",
+   "comments": 16,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 115,
+   "title": "Improve table rendering on narrow screens",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "alice",
+   "assignee": "bob",
+   "created_at": "2026-03-18",
+   "updated_at": "2026-11-01",
+   "comments": 11,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 116,
+   "title": "Add request id to logs",
+   "state": "closed",
+   "labels": [],
+   "author": "ivan",
+   "assignee": "carol",
+   "created_at": "2026-04-19",
+   "updated_at": "2026-09-03",
+   "comments": 4,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 119,
+   "title": "Add OpenTelemetry spans",
+   "state": "closed",
+   "labels": [
+    "docs"
+   ],
+   "author": "dave",
+   "assignee": null,
+   "created_at": "2026-09-28",
+   "updated_at": "2026-11-14",
+   "comments": 9,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 122,
+   "title": "Type error in webhook handler",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "alice",
+   "assignee": "judy",
+   "created_at": "2026-09-15",
+   "updated_at": "2026-09-08",
+   "comments": 17,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 125,
+   "title": "Type error in webhook handler",
+   "state": "open",
+   "labels": [
+    "bug"
+   ],
+   "author": "alice",
+   "assignee": "frank",
+   "created_at": "2026-02-23",
+   "updated_at": "2026-11-02",
+   "comments": 2,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 126,
+   "title": "Search returns stale results",
+   "state": "open",
+   "labels": [
+    "good first issue"
+   ],
+   "author": "dave",
+   "assignee": "heidi",
+   "created_at": "2026-08-07",
+   "updated_at": "2026-11-05",
+   "comments": 13,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 127,
+   "title": "Handle malformed JSON body",
+   "state": "closed",
+   "labels": [],
+   "author": "alice",
+   "assignee": null,
+   "created_at": "2026-07-12",
+   "updated_at": "2026-10-14",
+   "comments": 20,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 128,
+   "title": "Webhook retries duplicate events",
+   "state": "open",
+   "labels": [
+    "good first issue",
+    "docs"
+   ],
+   "author": "grace",
+   "assignee": "carol",
+   "created_at": "2026-02-08",
+   "updated_at": "2026-09-07",
+   "comments": 8,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 129,
+   "title": "Rate limit headers are missing on 429",
+   "state": "open",
+   "labels": [],
+   "author": "ivan",
+   "assignee": "alice",
+   "created_at": "2026-08-26",
+   "updated_at": "2026-11-04",
+   "comments": 2,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 130,
+   "title": "Race condition in cache eviction",
+   "state": "open",
+   "labels": [
+    "performance",
+    "good first issue"
+   ],
+   "author": "grace",
+   "assignee": "erin",
+   "created_at": "2026-04-28",
+   "updated_at": "2026-10-02",
+   "comments": 14,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 132,
+   "title": "Webhook retries duplicate events",
+   "state": "open",
+   "labels": [
+    "enhancement",
+    "good first issue"
+   ],
+   "author": "frank",
+   "assignee": "alice",
+   "created_at": "2026-05-07",
+   "updated_at": "2026-09-19",
+   "comments": 1,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 134,
+   "title": "Improve table rendering on narrow screens",
+   "state": "open",
+   "labels": [
+    "bug"
+   ],
+   "author": "dave",
+   "assignee": "grace",
+   "created_at": "2026-09-03",
+   "updated_at": "2026-09-03",
+   "comments": 3,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 135,
+   "title": "Search returns stale results",
+   "state": "open",
+   "labels": [],
+   "author": "erin",
+   "assignee": "dave",
+   "created_at": "2026-02-14",
+   "updated_at": "2026-11-19",
+   "comments": 21,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 136,
+   "title": "Handle malformed JSON body",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "bob",
+   "assignee": "alice",
+   "created_at": "2026-03-22",
+   "updated_at": "2026-11-10",
+   "comments": 14,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 139,
+   "title": "Support Unicode repo names",
+   "state": "open",
+   "labels": [],
+   "author": "frank",
+   "assignee": "bob",
+   "created_at": "2026-02-18",
+   "updated_at": "2026-09-17",
+   "comments": 7,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 141,
+   "title": "CLI crashes on missing config",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "ivan",
+   "assignee": "erin",
+   "created_at": "2026-09-23",
+   "updated_at": "2026-10-20",
+   "comments": 21,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 142,
+   "title": "Support Unicode repo names",
+   "state": "open",
+   "labels": [
+    "bug"
+   ],
+   "author": "dave",
+   "assignee": null,
+   "created_at": "2026-02-24",
+   "updated_at": "2026-11-05",
+   "comments": 10,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 145,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "closed",
+   "labels": [
+    "security"
+   ],
+   "author": "alice",
+   "assignee": "alice",
+   "created_at": "2026-08-09",
+   "updated_at": "2026-09-03",
+   "comments": 10,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 148,
+   "title": "Webhook retries duplicate events",
+   "state": "open",
+   "labels": [
+    "enhancement"
+   ],
+   "author": "bob",
+   "assignee": null,
+   "created_at": "2026-08-18",
+   "updated_at": "2026-11-14",
+   "comments": 4,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 149,
+   "title": "Rate limit headers are missing on 429",
+   "state": "open",
+   "labels": [
+    "security"
+   ],
+   "author": "alice",
+   "assignee": "frank",
+   "created_at": "2026-09-05",
+   "updated_at": "2026-10-05",
+   "comments": 6,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 152,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "closed",
+   "labels": [],
+   "author": "carol",
+   "assignee": "dave",
+   "created_at": "2026-06-25",
+   "updated_at": "2026-11-28",
+   "comments": 5,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 154,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "closed",
+   "labels": [],
+   "author": "dave",
+   "assignee": "erin",
+   "created_at": "2026-03-24",
+   "updated_at": "2026-10-26",
+   "comments": 5,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 156,
+   "title": "Handle malformed JSON body",
+   "state": "open",
+   "labels": [],
+   "author": "dave",
+   "assignee": "dave",
+   "created_at": "2026-08-08",
+   "updated_at": "2026-09-27",
+   "comments": 0,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 158,
+   "title": "CLI crashes on missing config",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "ivan",
+   "assignee": "frank",
+   "created_at": "2026-02-25",
+   "updated_at": "2026-10-12",
+   "comments": 0,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 160,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "open",
+   "labels": [
+    "security"
+   ],
+   "author": "frank",
+   "assignee": "grace",
+   "created_at": "2026-05-02",
+   "updated_at": "2026-09-20",
+   "comments": 19,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 161,
+   "title": "Panic when parsing empty filter",
+   "state": "open",
+   "labels": [
+    "security",
+    "enhancement"
+   ],
+   "author": "ivan",
+   "assignee": null,
+   "created_at": "2026-05-02",
+   "updated_at": "2026-11-14",
+   "comments": 23,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 163,
+   "title": "Flaky integration test in CI",
+   "state": "open",
+   "labels": [
+    "bug",
+    "docs"
+   ],
+   "author": "grace",
+   "assignee": "frank",
+   "created_at": "2026-06-22",
+   "updated_at": "2026-09-24",
+   "comments": 12,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 166,
+   "title": "Race condition in cache eviction",
+   "state": "open",
+   "labels": [
+    "enhancement"
+   ],
+   "author": "erin",
+   "assignee": "grace",
+   "created_at": "2026-07-22",
+   "updated_at": "2026-10-22",
+   "comments": 17,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 168,
+   "title": "Memory grows on long streaming responses",
+   "state": "open",
+   "labels": [
+    "enhancement"
+   ],
+   "author": "heidi",
+   "assignee": null,
+   "created_at": "2026-07-26",
+   "updated_at": "2026-11-20",
+   "comments": 6,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 170,
+   "title": "Improve table rendering on narrow screens",
+   "state": "open",
+   "labels": [
+    "good first issue"
+   ],
+   "author": "dave",
+   "assignee": null,
+   "created_at": "2026-02-10",
+   "updated_at": "2026-11-22",
+   "comments": 9,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 171,
+   "title": "Docs: pagination example is wrong",
+   "state": "open",
+   "labels": [
+    "bug"
+   ],
+   "author": "judy",
+   "assignee": "dave",
+   "created_at": "2026-01-08",
+   "updated_at": "2026-10-20",
+   "comments": 22,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/web",
+   "number": 173,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "open",
+   "labels": [
+    "enhancement",
+    "good first issue"
+   ],
+   "author": "ivan",
+   "assignee": "heidi",
+   "created_at": "2026-01-25",
+   "updated_at": "2026-09-25",
+   "comments": 1,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 174,
+   "title": "CLI crashes on missing config",
+   "state": "closed",
+   "labels": [],
+   "author": "judy",
+   "assignee": "frank",
+   "created_at": "2026-08-05",
+   "updated_at": "2026-10-22",
+   "comments": 24,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 177,
+   "title": "Support Unicode repo names",
+   "state": "closed",
+   "labels": [
+    "security",
+    "performance"
+   ],
+   "author": "erin",
+   "assignee": "ivan",
+   "created_at": "2026-03-24",
+   "updated_at": "2026-10-15",
+   "comments": 15,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 179,
+   "title": "Webhook retries duplicate events",
+   "state": "open",
+   "labels": [
+    "bug",
+    "docs"
+   ],
+   "author": "carol",
+   "assignee": "dave",
+   "created_at": "2026-04-09",
+   "updated_at": "2026-10-11",
+   "comments": 12,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 182,
+   "title": "Handle malformed JSON body",
+   "state": "open",
+   "labels": [
+    "bug"
+   ],
+   "author": "dave",
+   "assignee": "grace",
+   "created_at": "2026-07-14",
+   "updated_at": "2026-10-18",
+   "comments": 12,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 185,
+   "title": "Flaky integration test in CI",
+   "state": "closed",
+   "labels": [],
+   "author": "grace",
+   "assignee": "ivan",
+   "created_at": "2026-07-16",
+   "updated_at": "2026-09-12",
+   "comments": 23,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 188,
+   "title": "Panic when parsing empty filter",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "grace",
+   "assignee": null,
+   "created_at": "2026-04-09",
+   "updated_at": "2026-10-16",
+   "comments": 5,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 189,
+   "title": "Panic when parsing empty filter",
+   "state": "open",
+   "labels": [],
+   "author": "grace",
+   "assignee": "carol",
+   "created_at": "2026-07-19",
+   "updated_at": "2026-11-22",
+   "comments": 14,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 190,
+   "title": "Memory grows on long streaming responses",
+   "state": "closed",
+   "labels": [
+    "performance"
+   ],
+   "author": "grace",
+   "assignee": "erin",
+   "created_at": "2026-06-07",
+   "updated_at": "2026-10-11",
+   "comments": 24,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 192,
+   "title": "Rate limit headers are missing on 429",
+   "state": "closed",
+   "labels": [],
+   "author": "frank",
+   "assignee": "dave",
+   "created_at": "2026-08-01",
+   "updated_at": "2026-11-18",
+   "comments": 20,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 195,
+   "title": "Panic when parsing empty filter",
+   "state": "open",
+   "labels": [],
+   "author": "dave",
+   "assignee": "carol",
+   "created_at": "2026-01-08",
+   "updated_at": "2026-09-27",
+   "comments": 15,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 198,
+   "title": "Improve table rendering on narrow screens",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "bob",
+   "assignee": "carol",
+   "created_at": "2026-05-25",
+   "updated_at": "2026-10-06",
+   "comments": 9,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 201,
+   "title": "Incorrect timezone in audit log",
+   "state": "closed",
+   "labels": [],
+   "author": "dave",
+   "assignee": "bob",
+   "created_at": "2026-05-19",
+   "updated_at": "2026-11-13",
+   "comments": 18,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 202,
+   "title": "Rate limit headers are missing on 429",
+   "state": "open",
+   "labels": [
+    "good first issue"
+   ],
+   "author": "grace",
+   "assignee": null,
+   "created_at": "2026-02-26",
+   "updated_at": "2026-11-26",
+   "comments": 11,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 205,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "closed",
+   "labels": [
+    "bug"
+   ],
+   "author": "heidi",
+   "assignee": null,
+   "created_at": "2026-07-27",
+   "updated_at": "2026-10-04",
+   "comments": 4,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 206,
+   "title": "Deprecate legacy v1 endpoint",
+   "state": "closed",
+   "labels": [
+    "security"
+   ],
+   "author": "judy",
+   "assignee": "erin",
+   "created_at": "2026-09-25",
+   "updated_at": "2026-10-15",
+   "comments": 10,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 207,
+   "title": "Improve table rendering on narrow screens",
+   "state": "open",
+   "labels": [
+    "performance"
+   ],
+   "author": "frank",
+   "assignee": "alice",
+   "created_at": "2026-04-25",
+   "updated_at": "2026-10-19",
+   "comments": 15,
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 208,
+   "title": "Support Unicode repo names",
+   "state": "open",
+   "labels": [
+    "enhancement",
+    "docs"
+   ],
+   "author": "ivan",
+   "assignee": "dave",
+   "created_at": "2026-05-11",
+   "updated_at": "2026-10-20",
+   "comments": 2,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 211,
+   "title": "Add request id to logs",
+   "state": "open",
+   "labels": [
+    "performance",
+    "security"
+   ],
+   "author": "alice",
+   "assignee": "bob",
+   "created_at": "2026-04-23",
+   "updated_at": "2026-10-21",
+   "comments": 9,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 213,
+   "title": "Expose retry-after header",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "ivan",
+   "assignee": "frank",
+   "created_at": "2026-06-16",
+   "updated_at": "2026-11-17",
+   "comments": 11,
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 215,
+   "title": "Memory grows on long streaming responses",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "ivan",
+   "assignee": null,
+   "created_at": "2026-04-04",
+   "updated_at": "2026-11-07",
+   "comments": 5,
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 216,
+   "title": "Add OpenTelemetry spans",
+   "state": "open",
+   "labels": [
+    "docs",
+    "security"
+   ],
+   "author": "frank",
+   "assignee": "carol",
+   "created_at": "2026-09-20",
+   "updated_at": "2026-10-04",
+   "comments": 9,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 219,
+   "title": "Improve error message for expired tokens",
+   "state": "open",
+   "labels": [
+    "docs"
+   ],
+   "author": "heidi",
+   "assignee": "bob",
+   "created_at": "2026-01-02",
+   "updated_at": "2026-11-10",
+   "comments": 0,
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 221,
+   "title": "Add request id to logs",
+   "state": "open",
+   "labels": [
+    "performance",
+    "good first issue"
+   ],
+   "author": "bob",
+   "assignee": "grace",
+   "created_at": "2026-06-06",
+   "updated_at": "2026-09-09",
+   "comments": 15,
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  }
+ ],
+ "prs": [
+  {
+   "repo": "acme/api",
+   "number": 501,
+   "title": "Bump dependencies and fix lints",
+   "state": "merged",
+   "draft": true,
+   "author": "grace",
+   "updated_at": "2026-09-05T18:19:00Z",
+   "created_at": "2026-07-25",
+   "additions": 536,
+   "deletions": 194,
+   "changed_files": 15,
+   "reviewers": [
+    "erin",
+    "grace",
+    "judy"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 502,
+   "title": "Refactor auth token refresh",
+   "state": "closed",
+   "draft": false,
+   "author": "bob",
+   "updated_at": "2026-11-24T03:48:00Z",
+   "created_at": "2026-07-08",
+   "additions": 178,
+   "deletions": 282,
+   "changed_files": 3,
+   "reviewers": [
+    "alice"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 506,
+   "title": "Rewrite cache layer with LRU",
+   "state": "open",
+   "draft": false,
+   "author": "heidi",
+   "updated_at": "2026-11-20T15:18:00Z",
+   "created_at": "2026-06-22",
+   "additions": 240,
+   "deletions": 135,
+   "changed_files": 26,
+   "reviewers": [
+    "grace"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 508,
+   "title": "Fix webhook signature validation",
+   "state": "open",
+   "draft": true,
+   "author": "erin",
+   "updated_at": "2026-11-05T08:52:00Z",
+   "created_at": "2026-08-15",
+   "additions": 128,
+   "deletions": 239,
+   "changed_files": 23,
+   "reviewers": [
+    "grace",
+    "erin"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 512,
+   "title": "Add trace propagation",
+   "state": "merged",
+   "draft": false,
+   "author": "alice",
+   "updated_at": "2026-10-03T19:02:00Z",
+   "created_at": "2026-06-08",
+   "additions": 691,
+   "deletions": 294,
+   "changed_files": 19,
+   "reviewers": [],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 513,
+   "title": "Fix flaky snapshot test",
+   "state": "merged",
+   "draft": true,
+   "author": "judy",
+   "updated_at": "2026-09-16T16:41:00Z",
+   "created_at": "2026-09-21",
+   "additions": 834,
+   "deletions": 251,
+   "changed_files": 3,
+   "reviewers": [
+    "frank",
+    "grace",
+    "judy"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/api",
+   "number": 514,
+   "title": "Document deployment topology",
+   "state": "open",
+   "draft": false,
+   "author": "ivan",
+   "updated_at": "2026-09-11T13:44:00Z",
+   "created_at": "2026-06-15",
+   "additions": 91,
+   "deletions": 161,
+   "changed_files": 9,
+   "reviewers": [
+    "bob",
+    "grace"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 515,
+   "title": "Add trace propagation",
+   "state": "open",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-11-28T17:29:00Z",
+   "created_at": "2026-09-21",
+   "additions": 453,
+   "deletions": 389,
+   "changed_files": 2,
+   "reviewers": [
+    "erin"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/api",
+   "number": 517,
+   "title": "Add structured logging middleware",
+   "state": "open",
+   "draft": false,
+   "author": "dave",
+   "updated_at": "2026-10-15T22:31:00Z",
+   "created_at": "2026-07-10",
+   "additions": 565,
+   "deletions": 7,
+   "changed_files": 18,
+   "reviewers": [
+    "bob",
+    "dave",
+    "judy"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 518,
+   "title": "Support gzip request bodies",
+   "state": "closed",
+   "draft": false,
+   "author": "heidi",
+   "updated_at": "2026-11-27T04:31:00Z",
+   "created_at": "2026-09-08",
+   "additions": 468,
+   "deletions": 282,
+   "changed_files": 5,
+   "reviewers": [
+    "dave",
+    "ivan",
+    "carol"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 521,
+   "title": "Add cursor pagination to list endpoints",
+   "state": "open",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-10-11T16:17:00Z",
+   "created_at": "2026-09-28",
+   "additions": 153,
+   "deletions": 228,
+   "changed_files": 18,
+   "reviewers": [
+    "frank",
+    "judy",
+    "grace"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 524,
+   "title": "Optimize table serialization",
+   "state": "open",
+   "draft": false,
+   "author": "alice",
+   "updated_at": "2026-09-23T07:36:00Z",
+   "created_at": "2026-08-24",
+   "additions": 485,
+   "deletions": 361,
+   "changed_files": 30,
+   "reviewers": [
+    "grace",
+    "carol",
+    "heidi"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 526,
+   "title": "Add structured logging middleware",
+   "state": "merged",
+   "draft": false,
+   "author": "ivan",
+   "updated_at": "2026-11-19T10:55:00Z",
+   "created_at": "2026-09-01",
+   "additions": 740,
+   "deletions": 73,
+   "changed_files": 14,
+   "reviewers": [
+    "bob"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/api",
+   "number": 529,
+   "title": "Bump dependencies and fix lints",
+   "state": "merged",
+   "draft": false,
+   "author": "ivan",
+   "updated_at": "2026-10-20T22:25:00Z",
+   "created_at": "2026-09-11",
+   "additions": 642,
+   "deletions": 367,
+   "changed_files": 29,
+   "reviewers": [
+    "ivan",
+    "alice",
+    "bob"
+   ],
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/api",
+   "number": 532,
+   "title": "Add structured logging middleware",
+   "state": "merged",
+   "draft": false,
+   "author": "bob",
+   "updated_at": "2026-09-24T02:27:00Z",
+   "created_at": "2026-09-06",
+   "additions": 711,
+   "deletions": 153,
+   "changed_files": 29,
+   "reviewers": [],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/api",
+   "number": 535,
+   "title": "Add trace propagation",
+   "state": "open",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-09-10T11:23:00Z",
+   "created_at": "2026-07-06",
+   "additions": 180,
+   "deletions": 40,
+   "changed_files": 20,
+   "reviewers": [
+    "judy",
+    "dave",
+    "heidi"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 537,
+   "title": "Fix flaky snapshot test",
+   "state": "open",
+   "draft": true,
+   "author": "heidi",
+   "updated_at": "2026-09-15T20:16:00Z",
+   "created_at": "2026-08-22",
+   "additions": 560,
+   "deletions": 80,
+   "changed_files": 3,
+   "reviewers": [
+    "frank",
+    "erin",
+    "grace"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 541,
+   "title": "Document deployment topology",
+   "state": "open",
+   "draft": false,
+   "author": "frank",
+   "updated_at": "2026-10-07T12:54:00Z",
+   "created_at": "2026-08-23",
+   "additions": 303,
+   "deletions": 11,
+   "changed_files": 27,
+   "reviewers": [
+    "erin",
+    "alice",
+    "ivan"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 545,
+   "title": "Remove deprecated v1 fields",
+   "state": "open",
+   "draft": true,
+   "author": "erin",
+   "updated_at": "2026-10-25T07:38:00Z",
+   "created_at": "2026-07-21",
+   "additions": 100,
+   "deletions": 321,
+   "changed_files": 21,
+   "reviewers": [],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 549,
+   "title": "Fix webhook signature validation",
+   "state": "open",
+   "draft": false,
+   "author": "grace",
+   "updated_at": "2026-09-19T11:46:00Z",
+   "created_at": "2026-07-07",
+   "additions": 136,
+   "deletions": 276,
+   "changed_files": 29,
+   "reviewers": [
+    "ivan",
+    "judy"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 551,
+   "title": "Support gzip request bodies",
+   "state": "merged",
+   "draft": false,
+   "author": "bob",
+   "updated_at": "2026-10-27T15:51:00Z",
+   "created_at": "2026-09-03",
+   "additions": 145,
+   "deletions": 386,
+   "changed_files": 8,
+   "reviewers": [
+    "ivan",
+    "frank",
+    "bob"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "acme/web",
+   "number": 552,
+   "title": "Remove deprecated v1 fields",
+   "state": "closed",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-10-18T03:29:00Z",
+   "created_at": "2026-09-27",
+   "additions": 654,
+   "deletions": 190,
+   "changed_files": 4,
+   "reviewers": [
+    "heidi"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 555,
+   "title": "Fix flaky snapshot test",
+   "state": "merged",
+   "draft": false,
+   "author": "grace",
+   "updated_at": "2026-11-08T20:04:00Z",
+   "created_at": "2026-06-05",
+   "additions": 47,
+   "deletions": 19,
+   "changed_files": 10,
+   "reviewers": [
+    "bob",
+    "judy",
+    "dave"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 557,
+   "title": "Handle partial failures in batch API",
+   "state": "closed",
+   "draft": false,
+   "author": "carol",
+   "updated_at": "2026-10-15T11:42:00Z",
+   "created_at": "2026-09-21",
+   "additions": 102,
+   "deletions": 250,
+   "changed_files": 20,
+   "reviewers": [
+    "erin",
+    "alice",
+    "frank"
+   ],
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "acme/web",
+   "number": 561,
+   "title": "Remove deprecated v1 fields",
+   "state": "closed",
+   "draft": false,
+   "author": "frank",
+   "updated_at": "2026-10-08T11:06:00Z",
+   "created_at": "2026-06-13",
+   "additions": 283,
+   "deletions": 97,
+   "changed_files": 4,
+   "reviewers": [
+    "bob",
+    "dave",
+    "alice"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 564,
+   "title": "Bump dependencies and fix lints",
+   "state": "merged",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-09-05T18:13:00Z",
+   "created_at": "2026-07-27",
+   "additions": 891,
+   "deletions": 119,
+   "changed_files": 11,
+   "reviewers": [
+    "judy"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 567,
+   "title": "Introduce request timeout config",
+   "state": "open",
+   "draft": false,
+   "author": "carol",
+   "updated_at": "2026-09-05T17:16:00Z",
+   "created_at": "2026-06-12",
+   "additions": 809,
+   "deletions": 121,
+   "changed_files": 19,
+   "reviewers": [
+    "alice",
+    "carol"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 568,
+   "title": "Add structured logging middleware",
+   "state": "merged",
+   "draft": false,
+   "author": "frank",
+   "updated_at": "2026-09-24T13:33:00Z",
+   "created_at": "2026-06-15",
+   "additions": 516,
+   "deletions": 113,
+   "changed_files": 20,
+   "reviewers": [],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "acme/web",
+   "number": 571,
+   "title": "Document deployment topology",
+   "state": "merged",
+   "draft": false,
+   "author": "bob",
+   "updated_at": "2026-10-21T00:03:00Z",
+   "created_at": "2026-09-23",
+   "additions": 455,
+   "deletions": 37,
+   "changed_files": 29,
+   "reviewers": [],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "acme/web",
+   "number": 573,
+   "title": "Reduce binary size",
+   "state": "closed",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-09-05T08:39:00Z",
+   "created_at": "2026-08-15",
+   "additions": 518,
+   "deletions": 309,
+   "changed_files": 14,
+   "reviewers": [],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 575,
+   "title": "Add integration tests for retries",
+   "state": "merged",
+   "draft": false,
+   "author": "bob",
+   "updated_at": "2026-10-15T07:26:00Z",
+   "created_at": "2026-08-14",
+   "additions": 321,
+   "deletions": 340,
+   "changed_files": 9,
+   "reviewers": [
+    "carol",
+    "heidi"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "acme/web",
+   "number": 576,
+   "title": "Remove deprecated v1 fields",
+   "state": "merged",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-09-03T13:06:00Z",
+   "created_at": "2026-08-22",
+   "additions": 126,
+   "deletions": 210,
+   "changed_files": 12,
+   "reviewers": [
+    "alice",
+    "erin",
+    "ivan"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 577,
+   "title": "Document deployment topology",
+   "state": "open",
+   "draft": true,
+   "author": "ivan",
+   "updated_at": "2026-11-17T06:09:00Z",
+   "created_at": "2026-08-04",
+   "additions": 781,
+   "deletions": 142,
+   "changed_files": 19,
+   "reviewers": [
+    "grace"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 578,
+   "title": "Add cursor pagination to list endpoints",
+   "state": "open",
+   "draft": false,
+   "author": "erin",
+   "updated_at": "2026-11-22T22:17:00Z",
+   "created_at": "2026-08-12",
+   "additions": 7,
+   "deletions": 92,
+   "changed_files": 28,
+   "reviewers": [
+    "judy"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 579,
+   "title": "Bump dependencies and fix lints",
+   "state": "merged",
+   "draft": false,
+   "author": "grace",
+   "updated_at": "2026-09-24T20:01:00Z",
+   "created_at": "2026-09-11",
+   "additions": 162,
+   "deletions": 189,
+   "changed_files": 10,
+   "reviewers": [
+    "judy",
+    "bob"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 581,
+   "title": "Bump dependencies and fix lints",
+   "state": "open",
+   "draft": false,
+   "author": "heidi",
+   "updated_at": "2026-09-25T19:03:00Z",
+   "created_at": "2026-09-14",
+   "additions": 280,
+   "deletions": 110,
+   "changed_files": 25,
+   "reviewers": [],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 585,
+   "title": "Reduce binary size",
+   "state": "closed",
+   "draft": false,
+   "author": "alice",
+   "updated_at": "2026-09-10T21:43:00Z",
+   "created_at": "2026-07-13",
+   "additions": 614,
+   "deletions": 28,
+   "changed_files": 1,
+   "reviewers": [
+    "erin"
+   ],
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 587,
+   "title": "Add cursor pagination to list endpoints",
+   "state": "closed",
+   "draft": false,
+   "author": "carol",
+   "updated_at": "2026-10-10T10:07:00Z",
+   "created_at": "2026-09-18",
+   "additions": 721,
+   "deletions": 117,
+   "changed_files": 17,
+   "reviewers": [
+    "bob",
+    "grace"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 591,
+   "title": "Add integration tests for retries",
+   "state": "closed",
+   "draft": false,
+   "author": "grace",
+   "updated_at": "2026-09-15T02:55:00Z",
+   "created_at": "2026-08-04",
+   "additions": 415,
+   "deletions": 10,
+   "changed_files": 11,
+   "reviewers": [
+    "judy"
+   ],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 594,
+   "title": "Add trace propagation",
+   "state": "closed",
+   "draft": false,
+   "author": "grace",
+   "updated_at": "2026-09-14T03:15:00Z",
+   "created_at": "2026-08-24",
+   "additions": 348,
+   "deletions": 113,
+   "changed_files": 11,
+   "reviewers": [
+    "bob"
+   ],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 595,
+   "title": "Remove deprecated v1 fields",
+   "state": "open",
+   "draft": false,
+   "author": "carol",
+   "updated_at": "2026-11-17T06:57:00Z",
+   "created_at": "2026-07-04",
+   "additions": 150,
+   "deletions": 131,
+   "changed_files": 7,
+   "reviewers": [
+    "judy"
+   ],
+   "body": "We should handle this before the next minor version. See related RFC."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 596,
+   "title": "Fix flaky snapshot test",
+   "state": "merged",
+   "draft": false,
+   "author": "heidi",
+   "updated_at": "2026-09-25T20:31:00Z",
+   "created_at": "2026-08-28",
+   "additions": 643,
+   "deletions": 161,
+   "changed_files": 5,
+   "reviewers": [
+    "bob",
+    "heidi",
+    "ivan"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 599,
+   "title": "Bump dependencies and fix lints",
+   "state": "open",
+   "draft": false,
+   "author": "alice",
+   "updated_at": "2026-11-02T11:32:00Z",
+   "created_at": "2026-08-27",
+   "additions": 294,
+   "deletions": 39,
+   "changed_files": 21,
+   "reviewers": [],
+   "body": "Adding a regression test here would prevent this from coming back."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 603,
+   "title": "Rewrite cache layer with LRU",
+   "state": "closed",
+   "draft": false,
+   "author": "dave",
+   "updated_at": "2026-10-19T17:50:00Z",
+   "created_at": "2026-08-20",
+   "additions": 488,
+   "deletions": 256,
+   "changed_files": 5,
+   "reviewers": [],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 604,
+   "title": "Introduce request timeout config",
+   "state": "open",
+   "draft": false,
+   "author": "heidi",
+   "updated_at": "2026-10-23T02:32:00Z",
+   "created_at": "2026-07-12",
+   "additions": 382,
+   "deletions": 144,
+   "changed_files": 13,
+   "reviewers": [
+    "frank",
+    "alice",
+    "judy"
+   ],
+   "body": "Steps to reproduce are in the linked thread. This blocks the release."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 607,
+   "title": "Support gzip request bodies",
+   "state": "open",
+   "draft": false,
+   "author": "judy",
+   "updated_at": "2026-09-18T21:24:00Z",
+   "created_at": "2026-07-11",
+   "additions": 84,
+   "deletions": 298,
+   "changed_files": 22,
+   "reviewers": [
+    "frank"
+   ],
+   "body": "Reported by a customer on the enterprise plan. Impact is moderate."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 611,
+   "title": "Support gzip request bodies",
+   "state": "closed",
+   "draft": false,
+   "author": "frank",
+   "updated_at": "2026-09-20T22:05:00Z",
+   "created_at": "2026-07-22",
+   "additions": 720,
+   "deletions": 378,
+   "changed_files": 22,
+   "reviewers": [],
+   "body": "This has been reproduced locally with the latest build."
+  },
+  {
+   "repo": "beta/worker",
+   "number": 614,
+   "title": "Refactor auth token refresh",
+   "state": "open",
+   "draft": false,
+   "author": "dave",
+   "updated_at": "2026-09-12T09:11:00Z",
+   "created_at": "2026-07-05",
+   "additions": 159,
+   "deletions": 39,
+   "changed_files": 10,
+   "reviewers": [],
+   "body": "Adding a regression test here would prevent this from coming back."
+  }
+ ],
+ "commits": [
+  {
+   "repo": "acme/api",
+   "sha": "8ac5580bb2",
+   "message": "feat: add request ids",
+   "author": "alice",
+   "date": "2026-10-25T19:00:00Z",
+   "additions": 68,
+   "deletions": 96
+  },
+  {
+   "repo": "acme/api",
+   "sha": "29277d1be9",
+   "message": "chore: bump dependencies",
+   "author": "judy",
+   "date": "2026-09-24T14:00:00Z",
+   "additions": 23,
+   "deletions": 105
+  },
+  {
+   "repo": "acme/api",
+   "sha": "ad5d42b9e9",
+   "message": "perf: cache parsed schemas",
+   "author": "heidi",
+   "date": "2026-10-25T23:00:00Z",
+   "additions": 230,
+   "deletions": 59
+  },
+  {
+   "repo": "acme/api",
+   "sha": "3d88b4f474",
+   "message": "test: cover retry paths",
+   "author": "heidi",
+   "date": "2026-09-12T21:00:00Z",
+   "additions": 293,
+   "deletions": 112
+  },
+  {
+   "repo": "acme/api",
+   "sha": "c47630a8a7",
+   "message": "test: cover retry paths",
+   "author": "grace",
+   "date": "2026-11-06T06:00:00Z",
+   "additions": 71,
+   "deletions": 64
+  },
+  {
+   "repo": "acme/api",
+   "sha": "a40d5ba7cd",
+   "message": "fix: validate webhook signature",
+   "author": "frank",
+   "date": "2026-08-23T16:00:00Z",
+   "additions": 64,
+   "deletions": 72
+  },
+  {
+   "repo": "acme/api",
+   "sha": "c31578d709",
+   "message": "chore: bump dependencies",
+   "author": "erin",
+   "date": "2026-11-17T04:00:00Z",
+   "additions": 224,
+   "deletions": 23
+  },
+  {
+   "repo": "acme/api",
+   "sha": "e9f24823ab",
+   "message": "perf: cache parsed schemas",
+   "author": "heidi",
+   "date": "2026-10-01T13:00:00Z",
+   "additions": 28,
+   "deletions": 101
+  },
+  {
+   "repo": "acme/api",
+   "sha": "5f808389c8",
+   "message": "perf: cache parsed schemas",
+   "author": "grace",
+   "date": "2026-08-12T07:00:00Z",
+   "additions": 15,
+   "deletions": 81
+  },
+  {
+   "repo": "acme/api",
+   "sha": "19ee4a9b5d",
+   "message": "docs: update API examples",
+   "author": "carol",
+   "date": "2026-09-02T09:00:00Z",
+   "additions": 242,
+   "deletions": 35
+  },
+  {
+   "repo": "acme/api",
+   "sha": "b4c24369e7",
+   "message": "fix: validate webhook signature",
+   "author": "heidi",
+   "date": "2026-08-03T00:00:00Z",
+   "additions": 132,
+   "deletions": 55
+  },
+  {
+   "repo": "acme/api",
+   "sha": "26d5c0244d",
+   "message": "feat: add request ids",
+   "author": "judy",
+   "date": "2026-11-04T09:00:00Z",
+   "additions": 122,
+   "deletions": 77
+  },
+  {
+   "repo": "acme/api",
+   "sha": "0c1f317405",
+   "message": "perf: cache parsed schemas",
+   "author": "grace",
+   "date": "2026-11-03T03:00:00Z",
+   "additions": 256,
+   "deletions": 137
+  },
+  {
+   "repo": "acme/api",
+   "sha": "a104351b64",
+   "message": "feat: add request ids",
+   "author": "judy",
+   "date": "2026-09-23T04:00:00Z",
+   "additions": 150,
+   "deletions": 109
+  },
+  {
+   "repo": "acme/api",
+   "sha": "9d0066853d",
+   "message": "docs: update API examples",
+   "author": "dave",
+   "date": "2026-11-06T21:00:00Z",
+   "additions": 44,
+   "deletions": 134
+  },
+  {
+   "repo": "acme/api",
+   "sha": "5cf982f4e0",
+   "message": "feat: add cursor pagination",
+   "author": "ivan",
+   "date": "2026-08-13T15:00:00Z",
+   "additions": 23,
+   "deletions": 99
+  },
+  {
+   "repo": "acme/api",
+   "sha": "5ffb25664d",
+   "message": "test: cover retry paths",
+   "author": "alice",
+   "date": "2026-10-26T02:00:00Z",
+   "additions": 177,
+   "deletions": 61
+  },
+  {
+   "repo": "acme/api",
+   "sha": "a8bba205ca",
+   "message": "feat: add cursor pagination",
+   "author": "judy",
+   "date": "2026-10-05T01:00:00Z",
+   "additions": 181,
+   "deletions": 139
+  },
+  {
+   "repo": "acme/api",
+   "sha": "d056ab087a",
+   "message": "chore: bump dependencies",
+   "author": "heidi",
+   "date": "2026-11-21T05:00:00Z",
+   "additions": 70,
+   "deletions": 16
+  },
+  {
+   "repo": "acme/api",
+   "sha": "c6b74eba93",
+   "message": "fix: validate webhook signature",
+   "author": "alice",
+   "date": "2026-10-07T01:00:00Z",
+   "additions": 103,
+   "deletions": 10
+  },
+  {
+   "repo": "acme/api",
+   "sha": "ee50cae32d",
+   "message": "test: cover retry paths",
+   "author": "ivan",
+   "date": "2026-11-27T17:00:00Z",
+   "additions": 243,
+   "deletions": 64
+  },
+  {
+   "repo": "acme/api",
+   "sha": "c0095ffa81",
+   "message": "perf: cache parsed schemas",
+   "author": "erin",
+   "date": "2026-10-28T01:00:00Z",
+   "additions": 170,
+   "deletions": 69
+  },
+  {
+   "repo": "acme/api",
+   "sha": "cc1fdd980a",
+   "message": "docs: update API examples",
+   "author": "grace",
+   "date": "2026-11-24T14:00:00Z",
+   "additions": 198,
+   "deletions": 86
+  },
+  {
+   "repo": "acme/api",
+   "sha": "2ff945f2fd",
+   "message": "fix: validate webhook signature",
+   "author": "heidi",
+   "date": "2026-10-26T16:00:00Z",
+   "additions": 137,
+   "deletions": 21
+  },
+  {
+   "repo": "acme/api",
+   "sha": "6cba220065",
+   "message": "feat: add cursor pagination",
+   "author": "grace",
+   "date": "2026-09-18T09:00:00Z",
+   "additions": 165,
+   "deletions": 26
+  },
+  {
+   "repo": "acme/api",
+   "sha": "53147f6570",
+   "message": "test: cover retry paths",
+   "author": "erin",
+   "date": "2026-11-20T22:00:00Z",
+   "additions": 219,
+   "deletions": 42
+  },
+  {
+   "repo": "acme/api",
+   "sha": "71b0946d2a",
+   "message": "docs: update API examples",
+   "author": "heidi",
+   "date": "2026-08-24T11:00:00Z",
+   "additions": 223,
+   "deletions": 70
+  },
+  {
+   "repo": "acme/api",
+   "sha": "faa3b442bd",
+   "message": "fix: handle empty filter input",
+   "author": "bob",
+   "date": "2026-11-12T16:00:00Z",
+   "additions": 82,
+   "deletions": 7
+  },
+  {
+   "repo": "acme/api",
+   "sha": "d9248d31ec",
+   "message": "perf: avoid cloning tool output",
+   "author": "heidi",
+   "date": "2026-08-05T02:00:00Z",
+   "additions": 121,
+   "deletions": 93
+  },
+  {
+   "repo": "acme/api",
+   "sha": "625cb5e69c",
+   "message": "perf: avoid cloning tool output",
+   "author": "alice",
+   "date": "2026-09-22T14:00:00Z",
+   "additions": 190,
+   "deletions": 95
+  },
+  {
+   "repo": "acme/web",
+   "sha": "c371a6014c",
+   "message": "feat: add cursor pagination",
+   "author": "judy",
+   "date": "2026-09-17T11:00:00Z",
+   "additions": 204,
+   "deletions": 80
+  },
+  {
+   "repo": "acme/web",
+   "sha": "47a6499cdc",
+   "message": "perf: cache parsed schemas",
+   "author": "bob",
+   "date": "2026-08-24T05:00:00Z",
+   "additions": 256,
+   "deletions": 132
+  },
+  {
+   "repo": "acme/web",
+   "sha": "e963119aca",
+   "message": "feat: add request ids",
+   "author": "bob",
+   "date": "2026-10-25T08:00:00Z",
+   "additions": 229,
+   "deletions": 54
+  },
+  {
+   "repo": "acme/web",
+   "sha": "9cff11c8ba",
+   "message": "test: cover retry paths",
+   "author": "heidi",
+   "date": "2026-09-04T04:00:00Z",
+   "additions": 38,
+   "deletions": 115
+  },
+  {
+   "repo": "acme/web",
+   "sha": "e62c33350c",
+   "message": "fix: validate webhook signature",
+   "author": "bob",
+   "date": "2026-10-22T11:00:00Z",
+   "additions": 34,
+   "deletions": 140
+  },
+  {
+   "repo": "acme/web",
+   "sha": "4a8acbbe09",
+   "message": "test: cover retry paths",
+   "author": "carol",
+   "date": "2026-09-26T11:00:00Z",
+   "additions": 261,
+   "deletions": 57
+  },
+  {
+   "repo": "acme/web",
+   "sha": "fc1f119c0f",
+   "message": "perf: cache parsed schemas",
+   "author": "carol",
+   "date": "2026-09-26T15:00:00Z",
+   "additions": 14,
+   "deletions": 92
+  },
+  {
+   "repo": "acme/web",
+   "sha": "928dd4595b",
+   "message": "docs: update API examples",
+   "author": "heidi",
+   "date": "2026-09-20T02:00:00Z",
+   "additions": 34,
+   "deletions": 79
+  },
+  {
+   "repo": "acme/web",
+   "sha": "ff65edcfe3",
+   "message": "fix: validate webhook signature",
+   "author": "ivan",
+   "date": "2026-11-25T13:00:00Z",
+   "additions": 295,
+   "deletions": 18
+  },
+  {
+   "repo": "acme/web",
+   "sha": "f820156a72",
+   "message": "docs: update API examples",
+   "author": "bob",
+   "date": "2026-11-15T21:00:00Z",
+   "additions": 265,
+   "deletions": 88
+  },
+  {
+   "repo": "acme/web",
+   "sha": "e020da8972",
+   "message": "feat: add request ids",
+   "author": "judy",
+   "date": "2026-09-25T04:00:00Z",
+   "additions": 222,
+   "deletions": 128
+  },
+  {
+   "repo": "acme/web",
+   "sha": "dee9247069",
+   "message": "fix: handle empty filter input",
+   "author": "bob",
+   "date": "2026-09-10T05:00:00Z",
+   "additions": 83,
+   "deletions": 82
+  },
+  {
+   "repo": "acme/web",
+   "sha": "b5ef4afa88",
+   "message": "perf: cache parsed schemas",
+   "author": "frank",
+   "date": "2026-10-28T02:00:00Z",
+   "additions": 129,
+   "deletions": 50
+  },
+  {
+   "repo": "acme/web",
+   "sha": "f4a29319fa",
+   "message": "feat: add request ids",
+   "author": "erin",
+   "date": "2026-09-21T09:00:00Z",
+   "additions": 274,
+   "deletions": 23
+  },
+  {
+   "repo": "acme/web",
+   "sha": "a480a8a23d",
+   "message": "chore: bump dependencies",
+   "author": "judy",
+   "date": "2026-09-06T21:00:00Z",
+   "additions": 173,
+   "deletions": 144
+  },
+  {
+   "repo": "acme/web",
+   "sha": "d30a8bb5b4",
+   "message": "fix: handle empty filter input",
+   "author": "bob",
+   "date": "2026-08-21T18:00:00Z",
+   "additions": 136,
+   "deletions": 53
+  },
+  {
+   "repo": "acme/web",
+   "sha": "92c4576cc3",
+   "message": "refactor: split auth module",
+   "author": "judy",
+   "date": "2026-08-16T20:00:00Z",
+   "additions": 280,
+   "deletions": 74
+  },
+  {
+   "repo": "acme/web",
+   "sha": "f4a4540937",
+   "message": "test: cover retry paths",
+   "author": "heidi",
+   "date": "2026-09-26T21:00:00Z",
+   "additions": 208,
+   "deletions": 76
+  },
+  {
+   "repo": "acme/web",
+   "sha": "12741b77f5",
+   "message": "fix: handle empty filter input",
+   "author": "carol",
+   "date": "2026-11-14T15:00:00Z",
+   "additions": 238,
+   "deletions": 52
+  },
+  {
+   "repo": "acme/web",
+   "sha": "9b5716dc2e",
+   "message": "chore: bump dependencies",
+   "author": "frank",
+   "date": "2026-10-24T11:00:00Z",
+   "additions": 205,
+   "deletions": 33
+  },
+  {
+   "repo": "acme/web",
+   "sha": "5ec2baf0e0",
+   "message": "feat: add request ids",
+   "author": "ivan",
+   "date": "2026-08-11T07:00:00Z",
+   "additions": 239,
+   "deletions": 31
+  },
+  {
+   "repo": "acme/web",
+   "sha": "7344790612",
+   "message": "perf: cache parsed schemas",
+   "author": "carol",
+   "date": "2026-08-02T09:00:00Z",
+   "additions": 197,
+   "deletions": 107
+  },
+  {
+   "repo": "acme/web",
+   "sha": "f63f8ea40a",
+   "message": "chore: bump dependencies",
+   "author": "frank",
+   "date": "2026-10-07T05:00:00Z",
+   "additions": 256,
+   "deletions": 131
+  },
+  {
+   "repo": "acme/web",
+   "sha": "7f7781321e",
+   "message": "test: cover retry paths",
+   "author": "heidi",
+   "date": "2026-08-03T12:00:00Z",
+   "additions": 259,
+   "deletions": 117
+  },
+  {
+   "repo": "acme/web",
+   "sha": "3df778c676",
+   "message": "perf: cache parsed schemas",
+   "author": "judy",
+   "date": "2026-10-02T01:00:00Z",
+   "additions": 145,
+   "deletions": 126
+  },
+  {
+   "repo": "acme/web",
+   "sha": "e198f6fd7f",
+   "message": "fix: validate webhook signature",
+   "author": "erin",
+   "date": "2026-08-28T03:00:00Z",
+   "additions": 221,
+   "deletions": 34
+  },
+  {
+   "repo": "acme/web",
+   "sha": "43e1e89e7e",
+   "message": "docs: update API examples",
+   "author": "grace",
+   "date": "2026-10-02T12:00:00Z",
+   "additions": 27,
+   "deletions": 145
+  },
+  {
+   "repo": "acme/web",
+   "sha": "318fd33afc",
+   "message": "docs: update API examples",
+   "author": "ivan",
+   "date": "2026-10-03T12:00:00Z",
+   "additions": 259,
+   "deletions": 115
+  },
+  {
+   "repo": "acme/web",
+   "sha": "8cc3affcfe",
+   "message": "test: cover retry paths",
+   "author": "judy",
+   "date": "2026-08-05T03:00:00Z",
+   "additions": 202,
+   "deletions": 95
+  },
+  {
+   "repo": "acme/web",
+   "sha": "fccb7e6268",
+   "message": "docs: update API examples",
+   "author": "ivan",
+   "date": "2026-10-25T04:00:00Z",
+   "additions": 102,
+   "deletions": 130
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "8066c14dca",
+   "message": "fix: handle empty filter input",
+   "author": "alice",
+   "date": "2026-08-05T22:00:00Z",
+   "additions": 171,
+   "deletions": 121
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "7484f2fd0f",
+   "message": "chore: bump dependencies",
+   "author": "judy",
+   "date": "2026-09-11T19:00:00Z",
+   "additions": 164,
+   "deletions": 41
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "fd6498abe9",
+   "message": "perf: avoid cloning tool output",
+   "author": "erin",
+   "date": "2026-10-17T16:00:00Z",
+   "additions": 273,
+   "deletions": 125
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "90b56ff8ce",
+   "message": "test: cover retry paths",
+   "author": "heidi",
+   "date": "2026-08-12T10:00:00Z",
+   "additions": 57,
+   "deletions": 106
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "4e956d80e4",
+   "message": "fix: handle empty filter input",
+   "author": "judy",
+   "date": "2026-11-09T20:00:00Z",
+   "additions": 297,
+   "deletions": 147
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "b83a4045dd",
+   "message": "fix: handle empty filter input",
+   "author": "judy",
+   "date": "2026-11-06T16:00:00Z",
+   "additions": 195,
+   "deletions": 37
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "aed25864f2",
+   "message": "perf: cache parsed schemas",
+   "author": "alice",
+   "date": "2026-08-07T00:00:00Z",
+   "additions": 226,
+   "deletions": 80
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "266b352f85",
+   "message": "refactor: split auth module",
+   "author": "dave",
+   "date": "2026-11-17T19:00:00Z",
+   "additions": 242,
+   "deletions": 15
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "23b4adaf89",
+   "message": "feat: add request ids",
+   "author": "dave",
+   "date": "2026-10-22T15:00:00Z",
+   "additions": 270,
+   "deletions": 96
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "f450521700",
+   "message": "chore: bump dependencies",
+   "author": "heidi",
+   "date": "2026-10-18T11:00:00Z",
+   "additions": 136,
+   "deletions": 123
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "f531383975",
+   "message": "perf: cache parsed schemas",
+   "author": "erin",
+   "date": "2026-10-08T09:00:00Z",
+   "additions": 148,
+   "deletions": 53
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "b4b0b39015",
+   "message": "fix: validate webhook signature",
+   "author": "frank",
+   "date": "2026-11-12T17:00:00Z",
+   "additions": 141,
+   "deletions": 73
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "921f33242d",
+   "message": "feat: add request ids",
+   "author": "grace",
+   "date": "2026-11-27T11:00:00Z",
+   "additions": 75,
+   "deletions": 74
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "490ac4de85",
+   "message": "feat: add cursor pagination",
+   "author": "frank",
+   "date": "2026-11-21T08:00:00Z",
+   "additions": 246,
+   "deletions": 54
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "d333baba88",
+   "message": "feat: add request ids",
+   "author": "erin",
+   "date": "2026-10-05T03:00:00Z",
+   "additions": 123,
+   "deletions": 62
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "ab0cfef683",
+   "message": "feat: add request ids",
+   "author": "dave",
+   "date": "2026-09-02T03:00:00Z",
+   "additions": 212,
+   "deletions": 84
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "78b7a4c719",
+   "message": "feat: add cursor pagination",
+   "author": "carol",
+   "date": "2026-08-18T05:00:00Z",
+   "additions": 209,
+   "deletions": 121
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "a67a3a10e1",
+   "message": "perf: cache parsed schemas",
+   "author": "erin",
+   "date": "2026-10-10T20:00:00Z",
+   "additions": 31,
+   "deletions": 22
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "92a6fd0cb1",
+   "message": "perf: cache parsed schemas",
+   "author": "ivan",
+   "date": "2026-08-06T13:00:00Z",
+   "additions": 91,
+   "deletions": 9
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "d6ff46a6bf",
+   "message": "refactor: split auth module",
+   "author": "heidi",
+   "date": "2026-09-24T09:00:00Z",
+   "additions": 20,
+   "deletions": 2
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "914c636e95",
+   "message": "perf: avoid cloning tool output",
+   "author": "bob",
+   "date": "2026-10-10T14:00:00Z",
+   "additions": 279,
+   "deletions": 134
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "e37e710b55",
+   "message": "chore: bump dependencies",
+   "author": "ivan",
+   "date": "2026-11-09T06:00:00Z",
+   "additions": 58,
+   "deletions": 84
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "bb2999394c",
+   "message": "fix: validate webhook signature",
+   "author": "erin",
+   "date": "2026-09-01T23:00:00Z",
+   "additions": 173,
+   "deletions": 75
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "ac915a1c30",
+   "message": "perf: cache parsed schemas",
+   "author": "carol",
+   "date": "2026-11-27T13:00:00Z",
+   "additions": 264,
+   "deletions": 83
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "661634725b",
+   "message": "feat: add cursor pagination",
+   "author": "carol",
+   "date": "2026-09-16T10:00:00Z",
+   "additions": 128,
+   "deletions": 1
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "6242c2d2eb",
+   "message": "perf: cache parsed schemas",
+   "author": "heidi",
+   "date": "2026-10-11T09:00:00Z",
+   "additions": 299,
+   "deletions": 146
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "4202ed73ce",
+   "message": "docs: update API examples",
+   "author": "dave",
+   "date": "2026-08-22T03:00:00Z",
+   "additions": 239,
+   "deletions": 78
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "6728e333b6",
+   "message": "feat: add request ids",
+   "author": "erin",
+   "date": "2026-08-21T09:00:00Z",
+   "additions": 189,
+   "deletions": 56
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "f53818cfd3",
+   "message": "chore: bump dependencies",
+   "author": "heidi",
+   "date": "2026-09-15T23:00:00Z",
+   "additions": 192,
+   "deletions": 106
+  },
+  {
+   "repo": "beta/worker",
+   "sha": "8cb3b26337",
+   "message": "fix: validate webhook signature",
+   "author": "ivan",
+   "date": "2026-09-25T07:00:00Z",
+   "additions": 42,
+   "deletions": 134
+  }
+ ],
+ "releases": [
+  {
+   "repo": "acme/api",
+   "tag": "v2.4.0",
+   "name": "acme/api v2.4.0",
+   "author": "heidi",
+   "published_at": "2026-09-28T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.4.0-rc.1",
+   "name": "acme/api v2.4.0-rc.1",
+   "author": "ivan",
+   "published_at": "2026-09-26T12:00:00Z",
+   "prerelease": true,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.3.2",
+   "name": "acme/api v2.3.2",
+   "author": "frank",
+   "published_at": "2026-09-24T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.3.1",
+   "name": "acme/api v2.3.1",
+   "author": "bob",
+   "published_at": "2026-10-22T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.3.0",
+   "name": "acme/api v2.3.0",
+   "author": "judy",
+   "published_at": "2026-10-20T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.2.0",
+   "name": "acme/api v2.2.0",
+   "author": "bob",
+   "published_at": "2026-10-18T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.1.0",
+   "name": "acme/api v2.1.0",
+   "author": "alice",
+   "published_at": "2026-11-16T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/api",
+   "tag": "v2.0.0",
+   "name": "acme/api v2.0.0",
+   "author": "ivan",
+   "published_at": "2026-11-14T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.4.0",
+   "name": "acme/web v2.4.0",
+   "author": "ivan",
+   "published_at": "2026-09-28T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.4.0-rc.1",
+   "name": "acme/web v2.4.0-rc.1",
+   "author": "dave",
+   "published_at": "2026-09-26T12:00:00Z",
+   "prerelease": true,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.3.2",
+   "name": "acme/web v2.3.2",
+   "author": "judy",
+   "published_at": "2026-09-24T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.3.1",
+   "name": "acme/web v2.3.1",
+   "author": "ivan",
+   "published_at": "2026-10-22T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.3.0",
+   "name": "acme/web v2.3.0",
+   "author": "carol",
+   "published_at": "2026-10-20T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.2.0",
+   "name": "acme/web v2.2.0",
+   "author": "carol",
+   "published_at": "2026-10-18T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.1.0",
+   "name": "acme/web v2.1.0",
+   "author": "frank",
+   "published_at": "2026-11-16T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "acme/web",
+   "tag": "v2.0.0",
+   "name": "acme/web v2.0.0",
+   "author": "ivan",
+   "published_at": "2026-11-14T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.4.0",
+   "name": "beta/worker v2.4.0",
+   "author": "heidi",
+   "published_at": "2026-09-28T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.4.0-rc.1",
+   "name": "beta/worker v2.4.0-rc.1",
+   "author": "bob",
+   "published_at": "2026-09-26T12:00:00Z",
+   "prerelease": true,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.3.2",
+   "name": "beta/worker v2.3.2",
+   "author": "dave",
+   "published_at": "2026-09-24T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.3.1",
+   "name": "beta/worker v2.3.1",
+   "author": "judy",
+   "published_at": "2026-10-22T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.3.0",
+   "name": "beta/worker v2.3.0",
+   "author": "heidi",
+   "published_at": "2026-10-20T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.2.0",
+   "name": "beta/worker v2.2.0",
+   "author": "bob",
+   "published_at": "2026-10-18T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.1.0",
+   "name": "beta/worker v2.1.0",
+   "author": "ivan",
+   "published_at": "2026-11-16T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  },
+  {
+   "repo": "beta/worker",
+   "tag": "v2.0.0",
+   "name": "beta/worker v2.0.0",
+   "author": "heidi",
+   "published_at": "2026-11-14T12:00:00Z",
+   "prerelease": false,
+   "draft": false,
+   "body": "Release notes with bug fixes, performance work and documentation updates. Includes changes from the previous minor line and a migration note."
+  }
+ ],
+ "code": [
+  {
+   "repo": "acme/api",
+   "path": "src/http/client.rs",
+   "line": 68,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/auth/token.rs",
+   "line": 289,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/auth/token.rs",
+   "line": 287,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/auth/token.rs",
+   "line": 345,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/auth/token.rs",
+   "line": 371,
+   "text": "// TODO: handle token when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/cache/lru.rs",
+   "line": 131,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/api/limits.rs",
+   "line": 297,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/webhooks/verify.rs",
+   "line": 217,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "docs/configuration.md",
+   "line": 278,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "docs/configuration.md",
+   "line": 36,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "docs/configuration.md",
+   "line": 17,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "tests/http_retries.rs",
+   "line": 93,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "tests/http_retries.rs",
+   "line": 393,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "tests/http_retries.rs",
+   "line": 192,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/serde/table.rs",
+   "line": 194,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/serde/table.rs",
+   "line": 42,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/serde/table.rs",
+   "line": 69,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/serde/table.rs",
+   "line": 61,
+   "text": "// TODO: handle token when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/mcp/server.rs",
+   "line": 202,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/mcp/server.rs",
+   "line": 66,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/mcp/tools.rs",
+   "line": 388,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/mcp/tools.rs",
+   "line": 153,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/http/client.rs",
+   "line": 218,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/http/client.rs",
+   "line": 195,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/http/client.rs",
+   "line": 127,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/http/client.rs",
+   "line": 178,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/auth/token.rs",
+   "line": 97,
+   "text": "// TODO: handle token when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/auth/token.rs",
+   "line": 17,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/cache/lru.rs",
+   "line": 393,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/cache/lru.rs",
+   "line": 124,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/cache/lru.rs",
+   "line": 35,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/cache/lru.rs",
+   "line": 305,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/api/limits.rs",
+   "line": 307,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/webhooks/verify.rs",
+   "line": 380,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "docs/configuration.md",
+   "line": 225,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "tests/http_retries.rs",
+   "line": 112,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "tests/http_retries.rs",
+   "line": 72,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/serde/table.rs",
+   "line": 375,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/serde/table.rs",
+   "line": 164,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/serde/table.rs",
+   "line": 307,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/server.rs",
+   "line": 155,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/server.rs",
+   "line": 339,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/server.rs",
+   "line": 114,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/tools.rs",
+   "line": 141,
+   "text": "// TODO: handle token when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/tools.rs",
+   "line": 286,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/tools.rs",
+   "line": 377,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "acme/web",
+   "path": "src/mcp/tools.rs",
+   "line": 321,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/http/client.rs",
+   "line": 254,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/http/client.rs",
+   "line": 177,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/http/client.rs",
+   "line": 269,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/http/client.rs",
+   "line": 357,
+   "text": "// TODO: handle token when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/auth/token.rs",
+   "line": 77,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/auth/token.rs",
+   "line": 193,
+   "text": "// TODO: handle token when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/auth/token.rs",
+   "line": 387,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/auth/token.rs",
+   "line": 243,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/cache/lru.rs",
+   "line": 154,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/cache/lru.rs",
+   "line": 238,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/api/limits.rs",
+   "line": 212,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/webhooks/verify.rs",
+   "line": 272,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/webhooks/verify.rs",
+   "line": 199,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/webhooks/verify.rs",
+   "line": 131,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 3)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/webhooks/verify.rs",
+   "line": 170,
+   "text": "// TODO: handle retry when the upstream call fails (attempt 4)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "docs/configuration.md",
+   "line": 190,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "tests/http_retries.rs",
+   "line": 371,
+   "text": "// TODO: handle timeout when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/serde/table.rs",
+   "line": 138,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/serde/table.rs",
+   "line": 345,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/mcp/server.rs",
+   "line": 97,
+   "text": "// TODO: handle rate limit when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/mcp/tools.rs",
+   "line": 107,
+   "text": "// TODO: handle cache when the upstream call fails (attempt 1)"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/mcp/tools.rs",
+   "line": 156,
+   "text": "// TODO: handle token when the upstream call fails (attempt 2)"
+  },
+  {
+   "repo": "acme/api",
+   "path": "src/api/limits.rs",
+   "line": 42,
+   "text": "// enforce the rate limit per token bucket"
+  },
+  {
+   "repo": "beta/worker",
+   "path": "src/http/client.rs",
+   "line": 88,
+   "text": "// respect rate limit headers from upstream"
+  }
+ ]
+}

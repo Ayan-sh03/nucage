@@ -1,0 +1,134 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use nucage::{search_catalog, Catalog, Sandbox, ToolRegistry};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "nucage",
+    about = "Sandboxed Nushell Code Mode runtime + benchmark"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the direct-MCP vs Nushell vs JS code-mode benchmark.
+    Bench {
+        /// Print the full JSON report instead of the summary table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a Nushell script inside the sandbox and print compact JSON.
+    Exec {
+        /// Script text. If omitted, --file or stdin is used.
+        #[arg(long, conflicts_with = "file")]
+        script: Option<String>,
+        /// Read the script from a file.
+        #[arg(long, conflicts_with = "script")]
+        file: Option<PathBuf>,
+    },
+    /// Show the upstream tool catalog, optionally filtered by query.
+    Tools {
+        #[arg(default_value = "")]
+        query: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Bench { json } => {
+            let report = nucage::run_bench()?;
+            let out_dir = format!("{}/bench/results", env!("CARGO_MANIFEST_DIR"));
+            fs::create_dir_all(&out_dir)?;
+            fs::write(
+                format!("{out_dir}/latest.json"),
+                serde_json::to_string_pretty(&report)?,
+            )?;
+            let md = nucage::render_markdown(&report);
+            fs::write(format!("{out_dir}/latest.md"), &md)?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("nucage benchmark ({} tasks)", report.totals.tasks);
+                println!(
+                    "{:<16} {:>10} {:>10} {:>10} {:>8} {:>7}",
+                    "task", "direct", "nu", "js", "nu pass", "js pass"
+                );
+                for t in &report.tasks {
+                    println!(
+                        "{:<16} {:>10} {:>10} {:>10} {:>8} {:>7}",
+                        t.id,
+                        t.direct.context_tokens,
+                        t.nu.context_tokens,
+                        t.js.context_tokens,
+                        if t.nu.passed { "yes" } else { "NO" },
+                        if t.js.passed { "yes" } else { "NO" },
+                    );
+                    if let Some(e) = &t.nu.error {
+                        println!("  nu error: {e}");
+                    }
+                    if let Some(e) = &t.js.error {
+                        println!("  js error: {e}");
+                    }
+                }
+                let x = &report.totals;
+                println!(
+                    "\ncontext tokens: direct {} | nu {} ({:.1}% less) | js {} ({:.1}% less)",
+                    x.direct_tokens,
+                    x.nu_tokens,
+                    x.nu_token_savings_pct,
+                    x.js_tokens,
+                    x.js_token_savings_pct
+                );
+                println!(
+                    "agent turns:    direct {} | nu {} | js {}",
+                    x.direct_turns, x.nu_turns, x.js_turns
+                );
+                println!(
+                    "pass rate:      nu {}/{} | js {}/{}",
+                    x.nu_passed, x.tasks, x.js_passed, x.tasks
+                );
+                println!("\nwrote bench/results/latest.json and latest.md");
+            }
+        }
+        Cmd::Exec { script, file } => {
+            let script = match (script, file) {
+                (Some(s), _) => s,
+                (None, Some(path)) => fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                (None, None) => {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+
+            let registry = Arc::new(ToolRegistry::load(ToolRegistry::default_path())?);
+            let catalog = Catalog::load(Catalog::default_path())?;
+            let sandbox = Sandbox::new(registry, catalog)?;
+            match sandbox.execute(&script) {
+                Ok(out) => println!("{}", out.json),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Cmd::Tools { query } => {
+            let catalog = Catalog::load(Catalog::default_path())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&search_catalog(&catalog, &query))?
+            );
+        }
+    }
+    Ok(())
+}

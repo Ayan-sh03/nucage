@@ -1,0 +1,398 @@
+{
+  "generated_at": "unix:1796232722",
+  "tokenizer": "cl100k_base (tiktoken-rs)",
+  "totals": {
+    "direct_tokens": 12463,
+    "nu_tokens": 1430,
+    "js_tokens": 1336,
+    "direct_turns": 12,
+    "nu_turns": 6,
+    "js_turns": 6,
+    "direct_passed": 6,
+    "nu_passed": 6,
+    "js_passed": 6,
+    "tasks": 6,
+    "nu_token_savings_pct": 88.5260370697264,
+    "js_token_savings_pct": 89.28026959801011
+  },
+  "tasks": [
+    {
+      "id": "pr_triage",
+      "prompt": "In acme/api, list the 5 most recently updated open, non-draft pull requests. Return only number, title and author.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 775,
+        "payload_tokens": 799,
+        "context_tokens": 1574,
+        "context_growth_tokens": 799,
+        "latency_ms": 0,
+        "answer": [
+          {
+            "number": 515,
+            "title": "Add trace propagation",
+            "author": "judy"
+          },
+          {
+            "number": 506,
+            "title": "Rewrite cache layer with LRU",
+            "author": "heidi"
+          },
+          {
+            "number": 517,
+            "title": "Add structured logging middleware",
+            "author": "dave"
+          },
+          {
+            "number": 521,
+            "title": "Add cursor pagination to list endpoints",
+            "author": "judy"
+          },
+          {
+            "number": 524,
+            "title": "Optimize table serialization",
+            "author": "alice"
+          }
+        ],
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 168,
+        "payload_tokens": 119,
+        "context_tokens": 287,
+        "context_growth_tokens": 119,
+        "latency_ms": 0,
+        "answer": [
+          {
+            "number": 515,
+            "title": "Add trace propagation",
+            "author": "judy"
+          },
+          {
+            "number": 506,
+            "title": "Rewrite cache layer with LRU",
+            "author": "heidi"
+          },
+          {
+            "number": 517,
+            "title": "Add structured logging middleware",
+            "author": "dave"
+          },
+          {
+            "number": 521,
+            "title": "Add cursor pagination to list endpoints",
+            "author": "judy"
+          },
+          {
+            "number": 524,
+            "title": "Optimize table serialization",
+            "author": "alice"
+          }
+        ],
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 128,
+        "payload_tokens": 167,
+        "context_tokens": 295,
+        "context_growth_tokens": 167,
+        "latency_ms": 76,
+        "answer": [
+          {
+            "number": 515,
+            "title": "Add trace propagation",
+            "author": "judy"
+          },
+          {
+            "number": 506,
+            "title": "Rewrite cache layer with LRU",
+            "author": "heidi"
+          },
+          {
+            "number": 517,
+            "title": "Add structured logging middleware",
+            "author": "dave"
+          },
+          {
+            "number": 521,
+            "title": "Add cursor pagination to list endpoints",
+            "author": "judy"
+          },
+          {
+            "number": 524,
+            "title": "Optimize table serialization",
+            "author": "alice"
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "count_bugs",
+      "prompt": "Count the open issues labeled 'bug' across all three repos.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 3,
+        "internal_calls": 3,
+        "schema_tokens": 775,
+        "payload_tokens": 615,
+        "context_tokens": 1390,
+        "context_growth_tokens": 615,
+        "latency_ms": 0,
+        "answer": 7,
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 168,
+        "payload_tokens": 72,
+        "context_tokens": 240,
+        "context_growth_tokens": 72,
+        "latency_ms": 0,
+        "answer": 7,
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 128,
+        "payload_tokens": 56,
+        "context_tokens": 184,
+        "context_growth_tokens": 56,
+        "latency_ms": 35,
+        "answer": 7,
+        "error": null
+      }
+    },
+    {
+      "id": "top_committer",
+      "prompt": "Across all three repos, return the login of the user with the most commits and their commit count.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 3,
+        "internal_calls": 3,
+        "schema_tokens": 775,
+        "payload_tokens": 4977,
+        "context_tokens": 5752,
+        "context_growth_tokens": 4977,
+        "latency_ms": 2,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 168,
+        "payload_tokens": 89,
+        "context_tokens": 257,
+        "context_growth_tokens": 89,
+        "latency_ms": 1,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 128,
+        "payload_tokens": 120,
+        "context_tokens": 248,
+        "context_growth_tokens": 120,
+        "latency_ms": 36,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      }
+    },
+    {
+      "id": "latest_release",
+      "prompt": "Return the latest stable (non-prerelease) release of acme/api: tag, name and author.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 775,
+        "payload_tokens": 709,
+        "context_tokens": 1484,
+        "context_growth_tokens": 709,
+        "latency_ms": 0,
+        "answer": {
+          "tag": "v2.1.0",
+          "name": "acme/api v2.1.0",
+          "author": "alice"
+        },
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 168,
+        "payload_tokens": 55,
+        "context_tokens": 223,
+        "context_growth_tokens": 55,
+        "latency_ms": 0,
+        "answer": {
+          "tag": "v2.1.0",
+          "name": "acme/api v2.1.0",
+          "author": "alice"
+        },
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 128,
+        "payload_tokens": 94,
+        "context_tokens": 222,
+        "context_growth_tokens": 94,
+        "latency_ms": 38,
+        "answer": {
+          "tag": "v2.1.0",
+          "name": "acme/api v2.1.0",
+          "author": "alice"
+        },
+        "error": null
+      }
+    },
+    {
+      "id": "code_search",
+      "prompt": "Search the code index for 'rate limit' and return the distinct repo names that contain a match, sorted.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 775,
+        "payload_tokens": 584,
+        "context_tokens": 1359,
+        "context_growth_tokens": 584,
+        "latency_ms": 0,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 168,
+        "payload_tokens": 29,
+        "context_tokens": 197,
+        "context_growth_tokens": 29,
+        "latency_ms": 0,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 1,
+        "schema_tokens": 128,
+        "payload_tokens": 44,
+        "context_tokens": 172,
+        "context_growth_tokens": 44,
+        "latency_ms": 36,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "busiest_repo",
+      "prompt": "Which of the three repos has the most open issues? Return repo and open_issues.",
+      "direct": {
+        "mode": "direct",
+        "passed": true,
+        "turns": 3,
+        "internal_calls": 3,
+        "schema_tokens": 775,
+        "payload_tokens": 129,
+        "context_tokens": 904,
+        "context_growth_tokens": 129,
+        "latency_ms": 0,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
+        "error": null
+      },
+      "nu": {
+        "mode": "nu",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 168,
+        "payload_tokens": 58,
+        "context_tokens": 226,
+        "context_growth_tokens": 58,
+        "latency_ms": 0,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
+        "error": null
+      },
+      "js": {
+        "mode": "js",
+        "passed": true,
+        "turns": 1,
+        "internal_calls": 3,
+        "schema_tokens": 128,
+        "payload_tokens": 87,
+        "context_tokens": 215,
+        "context_growth_tokens": 87,
+        "latency_ms": 37,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
+        "error": null
+      }
+    }
+  ]
+}
