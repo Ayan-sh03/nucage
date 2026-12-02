@@ -59,6 +59,20 @@ cargo run --release -- tools pr
 
 The command prints the tool name, the flags and an example.
 
+## Use as an MCP server
+
+`nucage` speaks MCP over stdio.
+
+```bash
+nucage mcp --mode direct
+```
+
+`direct` exposes all tools as normal MCP tools. Use `--mode nu` to expose only
+`search_tools` and `execute_nu`.
+
+Add the server to your MCP client. The client starts `nucage` and talks to it
+over stdin and stdout.
+
 ## Sandbox rules
 
 The sandbox has these rules:
@@ -77,7 +91,6 @@ The sandbox has these rules:
 
 This is the first version. It has these limits:
 
-- It has no MCP server yet. You can use only `exec` and `tools`.
 - The timeout stops waiting. It does not stop the Nushell thread.
 - The check for file commands is simple. The main protection is the command
   allowlist and the check for `^` commands.
