@@ -63,11 +63,13 @@ github list-prs --repo acme/api --state open
 - DONE: Add the Nushell cheat sheet to the `execute_nu` description, including “do not pipe into `to json`”.
 - DONE: Name the offending token on blocked external calls and suggest quoting it.
 - DONE: Convert upstream JSON objects into Nushell records and tables.
+- DONE: Connect to real stdio upstream MCP servers and compile their JSON Schemas into typed Nushell commands.
+- DONE: Return structured tool results and upstream errors through the Nushell bridge.
 - NOT DONE: Return structured `miette` parse errors so the agent can fix syntax in one retry.
 - NOT DONE: Log every tool call, execution time, and output byte count with `tracing`.
-- DONE: Add the Nushell cheat sheet to the `execute_nu` description.
 - NOT DONE: Test that an agent fixes a syntax error on retry.
 - NOT DONE: Test a 5 MB upstream payload.
+- NOT DONE: Support remote Streamable HTTP upstreams.
 - DONE: Add pure commands: `math sum/avg/min/max`, `str trim/contains/downcase/replace`, `split row`, `into int/float/string`, `compact`, `reverse`, and related filters.
 
 ## Milestones
@@ -87,7 +89,12 @@ github list-prs --repo acme/api --state open
 - DONE: Expose `search_tools` and `execute_nu`.
 - DONE: `rmcp` client for real upstream MCP servers over stdio.
 - DONE: Load real upstream schemas at startup and compile them into Nushell commands.
+- DONE: Integration test starts a real stdio upstream, lists its tools, and calls one.
+- DONE: Verified against `@modelcontextprotocol/server-everything` (13 tools).
+- NOT DONE: Remote Streamable HTTP upstreams.
+- NOT DONE: Test the adaptive catalog path with a real server that has more than 30 tools.
 - DONE: Connect OpenCode to the server and run real agent sessions.
+- NOT DONE: Run the agent benchmark against a real upstream API.
 
 ### Hardening and DX
 
@@ -106,7 +113,7 @@ github list-prs --repo acme/api --state open
 - DONE: Real OpenCode agent runs with real token usage.
 - NOT DONE: Starlark baseline.
 - NOT DONE: 15 to 20 multi-step tasks.
-- NOT DONE: Two mock or real APIs.
+- NOT DONE: Two APIs, with at least one real upstream server.
 - DONE: Token, turn, pass-rate, and latency data for 6 tasks.
 - NOT DONE: Syntax failure rate.
 - NOT DONE: README token table and demo GIF.
