@@ -154,6 +154,20 @@ impl Sandbox {
             working_set.add_decl(Box::new(nu_command::Enumerate));
             working_set.add_decl(Box::new(nu_command::Default));
             working_set.add_decl(Box::new(nu_command::Merge));
+            working_set.add_decl(Box::new(nu_command::Compact));
+            working_set.add_decl(Box::new(nu_command::Reverse));
+            working_set.add_decl(Box::new(nu_command::MathSum));
+            working_set.add_decl(Box::new(nu_command::MathAvg));
+            working_set.add_decl(Box::new(nu_command::MathMin));
+            working_set.add_decl(Box::new(nu_command::MathMax));
+            working_set.add_decl(Box::new(nu_command::StrTrim));
+            working_set.add_decl(Box::new(nu_command::StrContains));
+            working_set.add_decl(Box::new(nu_command::StrDowncase));
+            working_set.add_decl(Box::new(nu_command::StrReplace));
+            working_set.add_decl(Box::new(nu_command::SplitRow));
+            working_set.add_decl(Box::new(nu_command::IntoInt));
+            working_set.add_decl(Box::new(nu_command::IntoFloat));
+            working_set.add_decl(Box::new(nu_command::IntoString));
 
             for def in &catalog.tools {
                 working_set.add_decl(Box::new(ApiCommand {
@@ -212,10 +226,16 @@ impl Sandbox {
             return Err(anyhow!("parse error:\n{}", errors.join("\n")));
         }
 
-        if block_has_external(&block, &working_set) {
-            return Err(anyhow!(
-                "sandbox: external command calls (^cmd) are not allowed"
-            ));
+        if let Some((_span, token)) = find_external(&block, &working_set) {
+            let token = token.trim();
+            let message = if token.starts_with('^') {
+                format!("sandbox: blocked external call '{token}'. OS commands are not available.")
+            } else {
+                format!(
+                    "sandbox: blocked external call '{token}'. If this is a string literal (such as a repo name), quote it: \"{token}\"."
+                )
+            };
+            return Err(anyhow!(message));
         }
 
         let delta = working_set.render();
@@ -292,32 +312,38 @@ fn blocked_source(script: &str) -> Option<&'static str> {
     None
 }
 
-fn block_has_external(block: &nu_protocol::ast::Block, ws: &StateWorkingSet) -> bool {
+fn find_external(block: &nu_protocol::ast::Block, ws: &StateWorkingSet) -> Option<(Span, String)> {
     block
         .pipelines
         .iter()
         .flat_map(|p| p.elements.iter())
-        .any(|el| expr_has_external(&el.expr, ws))
+        .find_map(|el| find_external_expr(&el.expr, ws))
 }
 
-fn expr_has_external(expr: &Expression, ws: &StateWorkingSet) -> bool {
+fn find_external_expr(expr: &Expression, ws: &StateWorkingSet) -> Option<(Span, String)> {
     match &expr.expr {
-        Expr::ExternalCall(_, _) => true,
-        Expr::Subexpression(id) | Expr::Block(id) | Expr::Closure(id) | Expr::RowCondition(id) => {
-            block_has_external(ws.get_block(*id), ws)
+        Expr::ExternalCall(head, _) => {
+            let span = head.span;
+            let text = String::from_utf8_lossy(ws.get_span_contents(span)).into_owned();
+            Some((span, text))
         }
-        Expr::FullCellPath(f) => expr_has_external(&f.head, ws),
-        Expr::BinaryOp(a, _, b) => expr_has_external(a, ws) || expr_has_external(b, ws),
-        Expr::UnaryNot(e) | Expr::Collect(_, e) => expr_has_external(e, ws),
-        Expr::List(items) => items.iter().any(|i| expr_has_external(i.expr(), ws)),
-        Expr::Record(items) => items.iter().any(|item| match item {
-            RecordItem::Pair(k, v) => expr_has_external(k, ws) || expr_has_external(v, ws),
-            RecordItem::Spread(_, e) => expr_has_external(e, ws),
+        Expr::Subexpression(id) | Expr::Block(id) | Expr::Closure(id) | Expr::RowCondition(id) => {
+            find_external(ws.get_block(*id), ws)
+        }
+        Expr::FullCellPath(f) => find_external_expr(&f.head, ws),
+        Expr::BinaryOp(a, _, b) => find_external_expr(a, ws).or_else(|| find_external_expr(b, ws)),
+        Expr::UnaryNot(e) | Expr::Collect(_, e) => find_external_expr(e, ws),
+        Expr::List(items) => items.iter().find_map(|i| find_external_expr(i.expr(), ws)),
+        Expr::Record(items) => items.iter().find_map(|item| match item {
+            RecordItem::Pair(k, v) => {
+                find_external_expr(k, ws).or_else(|| find_external_expr(v, ws))
+            }
+            RecordItem::Spread(_, e) => find_external_expr(e, ws),
         }),
-        Expr::StringInterpolation(es) => es.iter().any(|e| expr_has_external(e, ws)),
-        Expr::MatchBlock(arms) => arms.iter().any(|(_, e)| expr_has_external(e, ws)),
-        Expr::AttributeBlock(ab) => expr_has_external(&ab.item, ws),
-        _ => false,
+        Expr::StringInterpolation(es) => es.iter().find_map(|e| find_external_expr(e, ws)),
+        Expr::MatchBlock(arms) => arms.iter().find_map(|(_, e)| find_external_expr(e, ws)),
+        Expr::AttributeBlock(ab) => find_external_expr(&ab.item, ws),
+        _ => None,
     }
 }
 
@@ -343,7 +369,29 @@ mod tests {
     #[test]
     fn external_command_is_blocked() {
         let err = sandbox().execute("^ls").unwrap_err().to_string();
-        assert!(err.contains("external command"), "{err}");
+        assert!(err.contains("blocked external call"), "{err}");
+        assert!(err.contains("'ls'"), "{err}");
+    }
+
+    #[test]
+    fn unquoted_string_names_the_offending_token() {
+        let err = sandbox().execute("acme/api").unwrap_err().to_string();
+        assert!(err.contains("blocked external call 'acme/api'"), "{err}");
+        assert!(err.contains("quote it: \"acme/api\""), "{err}");
+    }
+
+    #[test]
+    fn added_pure_commands_run() {
+        let cases = [
+            ("[1 2 3] | math sum", "6"),
+            ("\"ABC\" | str downcase", "\"abc\""),
+            ("\"a,b\" | split row \",\" | length", "2"),
+            ("\"42\" | into int", "42"),
+        ];
+        for (script, expected) in cases {
+            let out = sandbox().execute(script).unwrap();
+            assert_eq!(out.json, expected, "{script}");
+        }
     }
 
     #[test]

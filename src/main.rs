@@ -144,7 +144,7 @@ fn main() -> Result<()> {
             let catalog = Catalog::load(Catalog::default_path())?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&search_catalog(&catalog, &query))?
+                serde_json::to_string_pretty(&search_catalog(&catalog, &query, false))?
             );
         }
         Cmd::Mcp { mode } => {

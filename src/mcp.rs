@@ -73,7 +73,7 @@ impl ServerHandler for NucageServer {
                 "Mock GitHub API. Call the tools to answer the user's question.".to_string()
             }
             McpMode::Nu => {
-                "Nushell Code Mode. Use search_tools to discover commands, then execute_nu with one pipeline. The final value is returned as compact JSON.".to_string()
+                "Nushell Code Mode. Use search_tools if a command is missing, then execute_nu with one pipeline. The execute_nu description contains a command index and a syntax cheat sheet.".to_string()
             }
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -105,7 +105,8 @@ impl ServerHandler for NucageServer {
             McpMode::Nu => match request.name.as_ref() {
                 "search_tools" => {
                     let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-                    let result = crate::data::search_catalog(&self.catalog, query);
+                    let detail = args.get("detail").and_then(Value::as_bool).unwrap_or(false);
+                    let result = crate::data::search_catalog(&self.catalog, query, detail);
                     Ok(text_result(serde_json::to_string(&result).unwrap_or_default()).into())
                 }
                 "execute_nu" => {
@@ -157,10 +158,13 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
         return vec![
             Tool::new(
                 "search_tools",
-                "Search the upstream tool catalog by keyword. Returns tool names, flags and examples.",
+                "Search the upstream tool catalog by keyword. Returns compact one-line matches, or full schemas when one tool matches or detail is true.",
                 json!({
                     "type": "object",
-                    "properties": { "query": { "type": "string", "description": "Keyword to search for" } },
+                    "properties": {
+                        "query": { "type": "string", "description": "Keyword to search for" },
+                        "detail": { "type": "boolean", "description": "Return full parameter schemas and examples" }
+                    },
                     "required": ["query"]
                 })
                 .as_object()
@@ -169,7 +173,7 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
             ),
             Tool::new(
                 "execute_nu",
-                "Run one Nushell program that calls tools and returns only the final value as JSON. Do not use OS commands. Example: github list-prs --repo acme/api --state open | where draft == false | sort-by updated_at --reverse | first 5 | select number title author",
+                crate::data::execute_nu_description(catalog),
                 json!({
                     "type": "object",
                     "properties": { "code": { "type": "string", "description": "Nushell pipeline" } },

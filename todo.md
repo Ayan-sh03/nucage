@@ -55,13 +55,19 @@ github list-prs --repo acme/api --state open
 ## Functional requirements
 
 - DONE: Implement `search_tools(query)` to return matching command names, flags, and examples.
-- NOT DONE: Improve `search_tools` matching. Multi-word queries currently return zero when the whole phrase is absent.
+- DONE: Improve `search_tools` matching. Tokenized weighted scoring handles multi-word queries.
+- DONE: `search_tools` never returns an empty list. Unknown queries fall back to the compact catalog.
+- DONE: `search_tools` returns compact one-line matches. Full schemas only for a single match or `detail: true`.
+- DONE: Inline a command index in `execute_nu` for catalogs up to 30 tools, and namespace summaries above that.
+- DONE: Add the Nushell cheat sheet to the `execute_nu` description, including “do not pipe into `to json`”.
+- DONE: Name the offending token on blocked external calls and suggest quoting it.
 - DONE: Convert upstream JSON objects into Nushell records and tables.
 - NOT DONE: Return structured `miette` parse errors so the agent can fix syntax in one retry.
 - NOT DONE: Log every tool call, execution time, and output byte count with `tracing`.
 - NOT DONE: Add the 12-line Nushell syntax guide to the `execute_nu` description.
 - NOT DONE: Test that an agent fixes a syntax error on retry.
 - NOT DONE: Test a 5 MB upstream payload.
+- DONE: Add pure commands: `math sum/avg/min/max`, `str trim/contains/downcase/replace`, `split row`, `into int/float/string`, `compact`, `reverse`, and related filters.
 
 ## Milestones
 
@@ -87,7 +93,7 @@ github list-prs --repo acme/api --state open
 - DONE: Output size cap.
 - NOT DONE: `miette` error formatting.
 - NOT DONE: `tracing` metrics.
-- NOT DONE: 12-line Nushell syntax guide inside `execute_nu`.
+- DONE: Nushell cheat sheet inside `execute_nu`.
 - NOT DONE: Syntax-error retry test.
 - NOT DONE: 5 MB payload test.
 - NOT DONE: Timeout cancellation.
@@ -110,7 +116,7 @@ github list-prs --repo acme/api --state open
 - DONE: Fixed-script benchmark.
 - DONE: OpenCode agent benchmark with 3 conditions.
 - DONE: Results saved as `bench/results/latest.md` and `bench/results/agent-latest.md`.
-- NOT DONE: The nucage agent run beats direct MCP on total prompt tokens. It currently loses because of discovery overhead and extra turns.
+- DONE: The nucage agent run beats direct MCP on total prompt tokens (4.8% less in the latest run).
 - NOT DONE: A benchmark large enough to show Code Mode's expected advantage.
 
 ## Reference benchmark target
@@ -125,7 +131,7 @@ The current nucage benchmark has 10 tools and 6 tasks, so it does not reach this
 
 | Risk | Status | Fix |
 |---|---|---|
-| LLM syntax errors | NOT DONE | Add a 12-line Nushell cheat sheet and structured errors. |
+| LLM syntax errors | NOT DONE | Cheat sheet added; structured `miette` errors and retry data are still missing. |
 | Async runtime deadlocks | DONE | `rmcp` runs on Tokio; blocking Nushell execution uses `spawn_blocking`. |
 | Accidental unsafe commands | DONE | Explicit allowlist, AST external-call block, and sandbox tests. |
 

@@ -1,28 +1,28 @@
 {
   "model": "opencode-go/deepseek-v4.1-flash",
-  "generated_at": "unix:1796234641",
+  "generated_at": "unix:1796235505",
   "totals": {
-    "tasks": 1,
-    "direct_prompt_tokens": 4626,
-    "opencode_prompt_tokens": 4190,
-    "nucage_prompt_tokens": 3938,
-    "direct_output_tokens": 171,
-    "opencode_output_tokens": 159,
-    "nucage_output_tokens": 221,
-    "direct_turns": 2,
-    "opencode_turns": 2,
-    "nucage_turns": 3,
-    "direct_tool_calls": 1,
-    "opencode_tool_calls": 1,
-    "nucage_tool_calls": 2,
-    "direct_passed": 1,
-    "opencode_passed": 1,
-    "nucage_passed": 1,
+    "tasks": 6,
+    "direct_prompt_tokens": 30913,
+    "opencode_prompt_tokens": 22796,
+    "nucage_prompt_tokens": 29428,
+    "direct_output_tokens": 881,
+    "opencode_output_tokens": 780,
+    "nucage_output_tokens": 1175,
+    "direct_turns": 12,
+    "opencode_turns": 12,
+    "nucage_turns": 16,
+    "direct_tool_calls": 12,
+    "opencode_tool_calls": 6,
+    "nucage_tool_calls": 12,
+    "direct_passed": 6,
+    "opencode_passed": 6,
+    "nucage_passed": 6,
     "direct_cost": 0.0,
     "opencode_cost": 0.0,
     "nucage_cost": 0.0,
-    "opencode_savings_pct": 9.424989191526157,
-    "nucage_savings_pct": 14.87246000864678
+    "opencode_savings_pct": 26.257561543687125,
+    "nucage_savings_pct": 4.803804224759809
   },
   "tasks": [
     {
@@ -31,16 +31,16 @@
       "direct": {
         "condition": "direct",
         "passed": true,
-        "input_tokens": 2834,
+        "input_tokens": 2840,
         "cache_read_tokens": 1792,
-        "prompt_tokens": 4626,
+        "prompt_tokens": 4632,
         "output_tokens": 171,
-        "reasoning_tokens": 92,
-        "final_context_tokens": 2758,
+        "reasoning_tokens": 96,
+        "final_context_tokens": 2764,
         "turns": 2,
         "tool_calls": 1,
         "cost": 0.0,
-        "latency_ms": 6757,
+        "latency_ms": 7256,
         "answer": [
           {
             "number": 515,
@@ -73,16 +73,16 @@
       "opencode": {
         "condition": "opencode",
         "passed": true,
-        "input_tokens": 4190,
-        "cache_read_tokens": 0,
-        "prompt_tokens": 4190,
+        "input_tokens": 2718,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 4254,
         "output_tokens": 159,
-        "reasoning_tokens": 117,
-        "final_context_tokens": 2534,
+        "reasoning_tokens": 138,
+        "final_context_tokens": 2598,
         "turns": 2,
         "tool_calls": 1,
         "cost": 0.0,
-        "latency_ms": 8511,
+        "latency_ms": 11011,
         "answer": [
           {
             "number": 515,
@@ -115,16 +115,16 @@
       "nucage": {
         "condition": "nucage",
         "passed": true,
-        "input_tokens": 3938,
-        "cache_read_tokens": 0,
-        "prompt_tokens": 3938,
-        "output_tokens": 221,
-        "reasoning_tokens": 28,
-        "final_context_tokens": 1493,
-        "turns": 3,
-        "tool_calls": 2,
+        "input_tokens": 1912,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 3448,
+        "output_tokens": 178,
+        "reasoning_tokens": 0,
+        "final_context_tokens": 1817,
+        "turns": 2,
+        "tool_calls": 1,
         "cost": 0.0,
-        "latency_ms": 8261,
+        "latency_ms": 6006,
         "answer": [
           {
             "number": 515,
@@ -152,6 +152,308 @@
             "author": "alice"
           }
         ],
+        "error": null
+      }
+    },
+    {
+      "id": "count_bugs",
+      "prompt": "Count the open issues labeled 'bug' across acme/api, acme/web and beta/worker.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 4546,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 4546,
+        "output_tokens": 263,
+        "reasoning_tokens": 18,
+        "final_context_tokens": 2696,
+        "turns": 2,
+        "tool_calls": 3,
+        "cost": 0.0,
+        "latency_ms": 8008,
+        "answer": 7,
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 1946,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 3482,
+        "output_tokens": 143,
+        "reasoning_tokens": 134,
+        "final_context_tokens": 1844,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 7008,
+        "answer": 7,
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 1995,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 3531,
+        "output_tokens": 191,
+        "reasoning_tokens": 129,
+        "final_context_tokens": 1918,
+        "turns": 2,
+        "tool_calls": 3,
+        "cost": 0.0,
+        "latency_ms": 8007,
+        "answer": 7,
+        "error": null
+      }
+    },
+    {
+      "id": "top_committer",
+      "prompt": "Across acme/api, acme/web and beta/worker, return the login of the user with the most commits and their commit count.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 8957,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 8957,
+        "output_tokens": 188,
+        "reasoning_tokens": 868,
+        "final_context_tokens": 7092,
+        "turns": 2,
+        "tool_calls": 3,
+        "cost": 0.0,
+        "latency_ms": 14015,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 2037,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 3573,
+        "output_tokens": 223,
+        "reasoning_tokens": 36,
+        "final_context_tokens": 1920,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 6756,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2648,
+        "cache_read_tokens": 3840,
+        "prompt_tokens": 6488,
+        "output_tokens": 235,
+        "reasoning_tokens": 168,
+        "final_context_tokens": 2534,
+        "turns": 3,
+        "tool_calls": 2,
+        "cost": 0.0,
+        "latency_ms": 10013,
+        "answer": {
+          "user": "heidi",
+          "commits": 17
+        },
+        "error": null
+      }
+    },
+    {
+      "id": "latest_release",
+      "prompt": "Return the most recently published stable (non-prerelease) release of acme/api: tag, name and author.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 4485,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 4485,
+        "output_tokens": 73,
+        "reasoning_tokens": 0,
+        "final_context_tokens": 2622,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 6006,
+        "answer": {
+          "tag": "v2.4.0",
+          "name": "acme/api v2.4.0",
+          "author": "ivan"
+        },
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 4077,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 4077,
+        "output_tokens": 89,
+        "reasoning_tokens": 132,
+        "final_context_tokens": 2426,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 7259,
+        "answer": {
+          "tag": "v2.4.0",
+          "name": "acme/api v2.4.0",
+          "author": "ivan"
+        },
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3623,
+        "cache_read_tokens": 1664,
+        "prompt_tokens": 5287,
+        "output_tokens": 193,
+        "reasoning_tokens": 54,
+        "final_context_tokens": 1919,
+        "turns": 3,
+        "tool_calls": 2,
+        "cost": 0.0,
+        "latency_ms": 9010,
+        "answer": {
+          "tag": "v2.4.0",
+          "name": "acme/api v2.4.0",
+          "author": "ivan"
+        },
+        "error": null
+      }
+    },
+    {
+      "id": "code_search",
+      "prompt": "Search the code index for 'rate limit' and return the distinct repo names that contain a match, sorted.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 2542,
+        "cache_read_tokens": 1792,
+        "prompt_tokens": 4334,
+        "output_tokens": 58,
+        "reasoning_tokens": 16,
+        "final_context_tokens": 2485,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 8759,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 3028,
+        "cache_read_tokens": 896,
+        "prompt_tokens": 3924,
+        "output_tokens": 72,
+        "reasoning_tokens": 0,
+        "final_context_tokens": 2287,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 5260,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3308,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 3308,
+        "output_tokens": 75,
+        "reasoning_tokens": 0,
+        "final_context_tokens": 1696,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 6010,
+        "answer": [
+          "acme/api",
+          "acme/web",
+          "beta/worker"
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "busiest_repo",
+      "prompt": "Which of acme/api, acme/web and beta/worker has the most open issues? Return repo and open_issues.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 3959,
+        "cache_read_tokens": 0,
+        "prompt_tokens": 3959,
+        "output_tokens": 128,
+        "reasoning_tokens": 7,
+        "final_context_tokens": 2093,
+        "turns": 2,
+        "tool_calls": 3,
+        "cost": 0.0,
+        "latency_ms": 5757,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 1950,
+        "cache_read_tokens": 1536,
+        "prompt_tokens": 3486,
+        "output_tokens": 94,
+        "reasoning_tokens": 0,
+        "final_context_tokens": 1832,
+        "turns": 2,
+        "tool_calls": 1,
+        "cost": 0.0,
+        "latency_ms": 6507,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2374,
+        "cache_read_tokens": 4992,
+        "prompt_tokens": 7366,
+        "output_tokens": 303,
+        "reasoning_tokens": 34,
+        "final_context_tokens": 2072,
+        "turns": 4,
+        "tool_calls": 3,
+        "cost": 0.0,
+        "latency_ms": 13015,
+        "answer": {
+          "repo": "acme/web",
+          "open_issues": 18
+        },
         "error": null
       }
     }

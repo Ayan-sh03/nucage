@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,8 @@ pub struct ToolDef {
     pub params: Vec<ToolParam>,
     #[serde(default)]
     pub example: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,33 +280,62 @@ pub fn load_tasks() -> Result<Vec<Task>> {
     Ok(serde_json::from_str(&text)?)
 }
 
+/// Ten lines that cover the Nushell subset the sandbox exposes.
+pub const NU_CHEAT_SHEET: &str = "\
+1. Quote text values: \"acme/api\". Unquoted paths look like external commands.
+2. Lists: [1 2 3] or [\"a\" \"b\"]; records: {a: 1}.
+3. Pipe values with |. $in is the current pipeline value.
+4. Filter: where draft == false, or where {|r| $r.draft == false}.
+5. Pick: select number title, get repo, reject body.
+6. Sort and slice: sort-by updated_at --reverse, first 5, last, reverse.
+7. Transform: each {|r| ...}, flatten, compact, length.
+8. Aggregate: group-by author, uniq, uniq-by field, math sum/avg/min/max.
+9. Text: str trim/contains/downcase/replace, split row, into int/float/string.
+10. Bind with let x = (...), then use $x. Return the final value; do NOT pipe into to json.";
+
+/// Build the `execute_nu` description. Small catalogs inline every signature so
+/// the agent can skip the discovery turn. Large catalogs inline only namespaces.
+pub fn execute_nu_description(catalog: &Catalog) -> String {
+    format!(
+        "Run one Nushell program that calls tools and returns only the final value as JSON. Do not use OS commands.\n\nCheat sheet:\n{}\n\nAvailable commands ({}):\n{}",
+        NU_CHEAT_SHEET,
+        catalog.tools.len(),
+        catalog_index(catalog)
+    )
+}
+
 /// Two meta-tools, exactly like the Cloudflare/Code-Mode shape. Token overhead is tiny
 /// compared to shipping every upstream tool schema.
-pub fn meta_tools_json(language: &str) -> Value {
+pub fn meta_tools_json(language: &str, catalog: Option<&Catalog>) -> Value {
     let execute_name = if language == "nu" {
         "execute_nu"
     } else {
         "execute_js"
     };
-    let syntax = if language == "nu" {
-        "Nushell pipelines. Examples:\n  github list-prs --repo acme/api --state open | where draft == false | first 5\n  `[...]` lists, `| where cond`, `| select a b`, `| sort-by x --reverse`, `| get col`, `| length`."
+    let description = if language == "nu" {
+        catalog.map(execute_nu_description).unwrap_or_else(|| {
+            "Run one Nushell program that returns only the final value as JSON.".to_string()
+        })
     } else {
-        "JavaScript in an async function. `await tools.github.list_prs({repo, state})`; build the final value and return it."
+        "Run one JavaScript async function. Use `await tools.github.list_prs({repo, state})`; return the final value.".to_string()
     };
     json!({
         "tools": [
             {
                 "name": "search_tools",
-                "description": "Search the upstream tool catalog by keyword. Returns matching tool names, flags and examples so you can call them from code mode.",
+                "description": "Search the upstream tool catalog by keyword. Returns compact one-line matches, or full schemas when one tool matches or detail is true.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "query": { "type": "string" } },
+                    "properties": {
+                        "query": { "type": "string" },
+                        "detail": { "type": "boolean", "description": "Return full parameter schemas and examples" }
+                    },
                     "required": ["query"]
                 }
             },
             {
                 "name": execute_name,
-                "description": format!("Run one program that calls multiple tools locally and returns only the final compact JSON. {syntax}"),
+                "description": description,
                 "inputSchema": {
                     "type": "object",
                     "properties": { "code": { "type": "string" } },
@@ -314,21 +346,239 @@ pub fn meta_tools_json(language: &str) -> Value {
     })
 }
 
-pub fn search_catalog(catalog: &Catalog, query: &str) -> Value {
-    let q = query.to_ascii_lowercase();
-    let hits: Vec<&ToolDef> = catalog
+pub fn search_catalog(catalog: &Catalog, query: &str, detail: bool) -> Value {
+    let query_tokens = tokenize(query);
+    let mut scored: Vec<(usize, &ToolDef)> = catalog
         .tools
         .iter()
-        .filter(|t| {
-            q.is_empty()
-                || t.op.to_ascii_lowercase().contains(&q)
-                || t.command.to_ascii_lowercase().contains(&q)
-                || t.description.to_ascii_lowercase().contains(&q)
+        .filter_map(|tool| {
+            let score = score_tool(tool, &query_tokens);
+            (score > 0 || query_tokens.is_empty()).then_some((score, tool))
         })
         .collect();
-    json!({
+
+    // Never dead-end: unknown queries get the compact catalog so the model can
+    // pick a command instead of searching again.
+    let fallback = scored.is_empty();
+    if fallback {
+        scored = catalog.tools.iter().map(|tool| (0, tool)).collect();
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.command.cmp(&b.1.command)));
+
+    let matches: Vec<String> = scored
+        .iter()
+        .map(|(_, tool)| compact_tool_line(tool))
+        .collect();
+    let mut out = json!({
         "query": query,
-        "count": hits.len(),
-        "tools": hits,
-    })
+        "count": matches.len(),
+        "fallback": fallback,
+        "matches": matches,
+    });
+
+    // Full schemas only when the query is unambiguous or detail is requested.
+    if detail || scored.len() == 1 {
+        let tools: Vec<&ToolDef> = scored.iter().map(|(_, tool)| *tool).collect();
+        out["tools"] = serde_json::to_value(tools).unwrap_or(Value::Null);
+    }
+    out
+}
+
+pub fn compact_tool_line(tool: &ToolDef) -> String {
+    let mut line = tool.command.clone();
+    for param in &tool.params {
+        line.push_str(&format!(" --{} <{}>", param.name, param.kind));
+    }
+    line.push_str(" — ");
+    line.push_str(&short_description(&tool.description));
+    line
+}
+
+fn short_description(text: &str) -> String {
+    let one_line = text.split(['\n', '.']).next().unwrap_or(text).trim();
+    if one_line.chars().count() <= 100 {
+        one_line.to_string()
+    } else {
+        let mut cut: String = one_line.chars().take(100).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Inline index for `execute_nu`. Small catalogs get every signature so the
+/// agent does not need a discovery turn. Large catalogs get namespaces only.
+pub fn catalog_index(catalog: &Catalog) -> String {
+    const INLINE_LIMIT: usize = 30;
+    if catalog.tools.len() <= INLINE_LIMIT {
+        return catalog
+            .tools
+            .iter()
+            .map(compact_tool_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut groups: BTreeMap<String, Vec<&ToolDef>> = BTreeMap::new();
+    for tool in &catalog.tools {
+        let mut parts = tool.command.split_whitespace();
+        let namespace = parts.next().unwrap_or("tools").to_string();
+        groups.entry(namespace).or_default().push(tool);
+    }
+
+    groups
+        .into_iter()
+        .map(|(namespace, tools)| {
+            let names: Vec<String> = tools
+                .iter()
+                .take(12)
+                .map(|tool| {
+                    tool.command
+                        .split_whitespace()
+                        .skip(1)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .map(|name| {
+                    if name.is_empty() {
+                        tools[0].op.clone()
+                    } else {
+                        name
+                    }
+                })
+                .collect();
+            let suffix = if tools.len() > 12 { ", …" } else { "" };
+            format!(
+                "{} ({}): {}{}",
+                namespace,
+                tools.len(),
+                names.join(", "),
+                suffix
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn score_tool(tool: &ToolDef, query_tokens: &[String]) -> usize {
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let query: HashSet<String> = query_tokens.iter().cloned().collect();
+    let names = token_set([tool.op.as_str(), tool.command.as_str()]);
+    let aliases = token_set(tool.aliases.iter().map(String::as_str));
+    let mut description_parts = vec![tool.description.as_str(), tool.example.as_str()];
+    for param in &tool.params {
+        description_parts.push(param.name.as_str());
+        description_parts.push(param.desc.as_str());
+    }
+    let description = token_set(description_parts);
+
+    3 * query.intersection(&names).count()
+        + 2 * query.intersection(&aliases).count()
+        + query.intersection(&description).count()
+}
+
+fn token_set<'a>(parts: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    parts.into_iter().flat_map(tokenize).collect()
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | '/'))
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let token = token.to_ascii_lowercase();
+            let trim = token.len() > 3
+                && token.ends_with('s')
+                && !token.ends_with("ss")
+                && !token.ends_with("us");
+            if trim {
+                token[..token.len() - 1].to_string()
+            } else {
+                token
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        Catalog::load(Catalog::default_path()).unwrap()
+    }
+
+    #[test]
+    fn search_never_dead_ends() {
+        let out = search_catalog(&catalog(), "zzzz nonsense unknown", false);
+        assert_eq!(out["fallback"], true);
+        assert!(out["count"].as_u64().unwrap() > 0);
+        assert_eq!(
+            out["matches"].as_array().unwrap().len(),
+            catalog().tools.len()
+        );
+    }
+
+    #[test]
+    fn multi_word_queries_score_across_tokens() {
+        for query in [
+            "github issues list repo",
+            "code search index",
+            "github release",
+            "count issues by label",
+        ] {
+            let out = search_catalog(&catalog(), query, false);
+            assert_eq!(out["fallback"], false, "{query}");
+            assert!(out["count"].as_u64().unwrap() > 0, "{query}");
+        }
+    }
+
+    #[test]
+    fn compact_by_default_detail_on_request() {
+        let out = search_catalog(&catalog(), "issue", false);
+        assert!(out["matches"].as_array().unwrap().len() > 1);
+        assert!(out.get("tools").is_none());
+
+        let detailed = search_catalog(&catalog(), "issue", true);
+        assert!(detailed["tools"].as_array().unwrap().len() > 1);
+    }
+
+    #[test]
+    fn single_match_returns_full_schema() {
+        let out = search_catalog(&catalog(), "release", false);
+        assert_eq!(out["count"], 1);
+        assert_eq!(out["tools"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod catalog_index_tests {
+    use super::*;
+
+    fn cat() -> Catalog {
+        Catalog::load(Catalog::default_path()).unwrap()
+    }
+
+    #[test]
+    fn small_catalog_inlines_signatures() {
+        let index = catalog_index(&cat());
+        assert!(index.contains("--repo <string>"));
+    }
+
+    #[test]
+    fn large_catalog_inlines_namespaces_only() {
+        let mut catalog = cat();
+        for i in 0..25 {
+            let mut tool = catalog.tools[i % 10].clone();
+            tool.op = format!("{}_{i}", tool.op);
+            tool.command = format!("bulk bulk-{i}");
+            catalog.tools.push(tool);
+        }
+        assert!(catalog.tools.len() > 30);
+        let index = catalog_index(&catalog);
+        assert!(index.contains("github (10):"), "{index}");
+        assert!(index.contains("bulk (25):"), "{index}");
+        assert!(!index.contains("--repo <string>"), "{index}");
+    }
 }

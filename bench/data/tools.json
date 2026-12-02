@@ -5,99 +5,262 @@
       "command": "github list-issues",
       "description": "List issues in a repository with optional state and label filters. Returns full issue records.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository, e.g. acme/api" },
-        { "name": "state", "type": "string", "required": false, "desc": "open or closed" },
-        { "name": "label", "type": "string", "required": false, "desc": "Only issues carrying this label" },
-        { "name": "limit", "type": "int", "required": false, "desc": "Maximum rows" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository, e.g. acme/api"
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "required": false,
+          "desc": "open or closed"
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "required": false,
+          "desc": "Only issues carrying this label"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Maximum rows"
+        }
       ],
-      "example": "github list-issues --repo acme/api --state open --label bug"
+      "example": "github list-issues --repo acme/api --state open --label bug",
+      "aliases": [
+        "issue",
+        "bug",
+        "label",
+        "filter",
+        "count",
+        "ticket"
+      ]
     },
     {
       "op": "get_issue",
       "command": "github get-issue",
       "description": "Fetch a single issue by repository and number.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" },
-        { "name": "number", "type": "int", "required": true, "desc": "Issue number" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "number",
+          "type": "int",
+          "required": true,
+          "desc": "Issue number"
+        }
       ],
-      "example": "github get-issue --repo acme/api --number 118"
+      "example": "github get-issue --repo acme/api --number 118",
+      "aliases": [
+        "issue",
+        "bug",
+        "ticket"
+      ]
     },
     {
       "op": "list_prs",
       "command": "github list-prs",
       "description": "List pull requests in a repository with an optional state filter. Includes draft flag and timestamps.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" },
-        { "name": "state", "type": "string", "required": false, "desc": "open, closed or merged" },
-        { "name": "limit", "type": "int", "required": false, "desc": "Maximum rows" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "required": false,
+          "desc": "open, closed or merged"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Maximum rows"
+        }
       ],
-      "example": "github list-prs --repo acme/api --state open"
+      "example": "github list-prs --repo acme/api --state open",
+      "aliases": [
+        "pr",
+        "pull",
+        "request",
+        "merge",
+        "draft"
+      ]
     },
     {
       "op": "get_pr",
       "command": "github get-pr",
       "description": "Fetch a single pull request by repository and number.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" },
-        { "name": "number", "type": "int", "required": true, "desc": "Pull request number" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "number",
+          "type": "int",
+          "required": true,
+          "desc": "Pull request number"
+        }
       ],
-      "example": "github get-pr --repo acme/api --number 503"
+      "example": "github get-pr --repo acme/api --number 503",
+      "aliases": [
+        "pr",
+        "pull",
+        "request"
+      ]
     },
     {
       "op": "list_commits",
       "command": "github list-commits",
       "description": "List commits in a repository, newest first. Returns sha, message, author and date.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" },
-        { "name": "limit", "type": "int", "required": false, "desc": "Maximum rows" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Maximum rows"
+        }
       ],
-      "example": "github list-commits --repo acme/api --limit 20"
+      "example": "github list-commits --repo acme/api --limit 20",
+      "aliases": [
+        "commit",
+        "history",
+        "contributor",
+        "author",
+        "top"
+      ]
     },
     {
       "op": "list_releases",
       "command": "github list-releases",
       "description": "List releases for a repository including prerelease and draft flags.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" },
-        { "name": "limit", "type": "int", "required": false, "desc": "Maximum rows" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Maximum rows"
+        }
       ],
-      "example": "github list-releases --repo acme/api"
+      "example": "github list-releases --repo acme/api",
+      "aliases": [
+        "release",
+        "version",
+        "tag",
+        "stable"
+      ]
     },
     {
       "op": "search_code",
       "command": "github search-code",
       "description": "Search the indexed source code for a text query. Returns repo, path, line and matching text.",
       "params": [
-        { "name": "query", "type": "string", "required": true, "desc": "Text to search for" }
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "desc": "Text to search for"
+        }
       ],
-      "example": "github search-code --query \"rate limit\""
+      "example": "github search-code --query \"rate limit\"",
+      "aliases": [
+        "search",
+        "code",
+        "grep",
+        "find",
+        "index",
+        "text"
+      ]
     },
     {
       "op": "get_user",
       "command": "github get-user",
       "description": "Fetch a user profile by login.",
       "params": [
-        { "name": "login", "type": "string", "required": true, "desc": "User login" }
+        {
+          "name": "login",
+          "type": "string",
+          "required": true,
+          "desc": "User login"
+        }
       ],
-      "example": "github get-user --login alice"
+      "example": "github get-user --login alice",
+      "aliases": [
+        "user",
+        "profile",
+        "login",
+        "person"
+      ]
     },
     {
       "op": "list_users",
       "command": "github list-users",
       "description": "List organization users with team and follower counts.",
       "params": [
-        { "name": "limit", "type": "int", "required": false, "desc": "Maximum rows" }
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Maximum rows"
+        }
       ],
-      "example": "github list-users --limit 10"
+      "example": "github list-users --limit 10",
+      "aliases": [
+        "user",
+        "people",
+        "member",
+        "team"
+      ]
     },
     {
       "op": "repo_stats",
       "command": "github repo-stats",
       "description": "Aggregate stats for one repository: open/closed issues, open PRs and commit count.",
       "params": [
-        { "name": "repo", "type": "string", "required": true, "desc": "Repository" }
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        }
       ],
-      "example": "github repo-stats --repo acme/web"
+      "example": "github repo-stats --repo acme/web",
+      "aliases": [
+        "repo",
+        "stats",
+        "statistic",
+        "count",
+        "summary",
+        "busiest",
+        "open",
+        "issue"
+      ]
     }
   ]
 }

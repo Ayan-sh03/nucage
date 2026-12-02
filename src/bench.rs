@@ -94,8 +94,8 @@ pub fn run() -> Result<Report> {
     };
 
     let direct_schema = bench.tokens_json(&catalog.direct_schema_json());
-    let nu_schema = bench.tokens_json(&meta_tools_json("nu"));
-    let js_schema = bench.tokens_json(&meta_tools_json("js"));
+    let nu_schema = bench.tokens_json(&meta_tools_json("nu", Some(&catalog)));
+    let js_schema = bench.tokens_json(&meta_tools_json("js", None));
 
     let mut reports = Vec::new();
     for task in &tasks {
