@@ -167,7 +167,7 @@ for repo in repos:
         )
 
 releases = []
-tags = ["v2.4.0", "v2.4.0-rc.1", "v2.3.2", "v2.3.1", "v2.3.0", "v2.2.0", "v2.1.0", "v2.0.0"]
+tags = ["v2.0.0", "v2.1.0", "v2.2.0", "v2.3.0", "v2.3.1", "v2.3.2", "v2.4.0-rc.1", "v2.4.0"]
 for repo in repos:
     for i, tag in enumerate(tags):
         releases.append(
@@ -176,7 +176,7 @@ for repo in repos:
                 "tag": tag,
                 "name": f"{repo} {tag}",
                 "author": random.choice(logins),
-                "published_at": f"2026-{9 + (i // 3):02d}-{28 - i * 2:02d}T12:00:00Z",
+                "published_at": f"2026-{1 + (i * 2) // 12:02d}-{1 + (i * 2) % 28:02d}T12:00:00Z",
                 "prerelease": "rc" in tag,
                 "draft": False,
                 "body": "Release notes with bug fixes, performance work and documentation updates. "
@@ -293,7 +293,7 @@ TASKS = [
     },
     {
         "id": "count_bugs",
-        "prompt": "Count the open issues labeled 'bug' across all three repos.",
+        "prompt": "Count the open issues labeled 'bug' across acme/api, acme/web and beta/worker.",
         "direct_calls": [
             {"tool": "list_issues", "args": {"repo": r, "state": "open", "label": "bug"}} for r in repos
         ],
@@ -309,7 +309,7 @@ TASKS = [
     },
     {
         "id": "top_committer",
-        "prompt": "Across all three repos, return the login of the user with the most commits and their commit count.",
+        "prompt": "Across acme/api, acme/web and beta/worker, return the login of the user with the most commits and their commit count.",
         "direct_calls": [{"tool": "list_commits", "args": {"repo": r}} for r in repos],
         "nu_script": '[ (github list-commits --repo acme/api) (github list-commits --repo acme/web) (github list-commits --repo beta/worker) ]\n'
         '| flatten | group-by author | transpose user commits\n'
@@ -324,7 +324,7 @@ TASKS = [
     },
     {
         "id": "latest_release",
-        "prompt": "Return the latest stable (non-prerelease) release of acme/api: tag, name and author.",
+        "prompt": "Return the most recently published stable (non-prerelease) release of acme/api: tag, name and author.",
         "direct_calls": [{"tool": "list_releases", "args": {"repo": "acme/api"}}],
         "nu_script": 'github list-releases --repo acme/api | where prerelease == false | sort-by published_at --reverse | first | select tag name author',
         "js_script": 'const rels = await tools.github.list_releases({ repo: "acme/api" });\n'
@@ -343,7 +343,7 @@ TASKS = [
     },
     {
         "id": "busiest_repo",
-        "prompt": "Which of the three repos has the most open issues? Return repo and open_issues.",
+        "prompt": "Which of acme/api, acme/web and beta/worker has the most open issues? Return repo and open_issues.",
         "direct_calls": [{"tool": "repo_stats", "args": {"repo": r}} for r in repos],
         "nu_script": '[ (github repo-stats --repo acme/api) (github repo-stats --repo acme/web) (github repo-stats --repo beta/worker) ]\n'
         '| sort-by open_issues --reverse | first | select repo open_issues',

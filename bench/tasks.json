@@ -43,7 +43,7 @@
  },
  {
   "id": "count_bugs",
-  "prompt": "Count the open issues labeled 'bug' across all three repos.",
+  "prompt": "Count the open issues labeled 'bug' across acme/api, acme/web and beta/worker.",
   "direct_calls": [
    {
     "tool": "list_issues",
@@ -76,7 +76,7 @@
  },
  {
   "id": "top_committer",
-  "prompt": "Across all three repos, return the login of the user with the most commits and their commit count.",
+  "prompt": "Across acme/api, acme/web and beta/worker, return the login of the user with the most commits and their commit count.",
   "direct_calls": [
    {
     "tool": "list_commits",
@@ -106,7 +106,7 @@
  },
  {
   "id": "latest_release",
-  "prompt": "Return the latest stable (non-prerelease) release of acme/api: tag, name and author.",
+  "prompt": "Return the most recently published stable (non-prerelease) release of acme/api: tag, name and author.",
   "direct_calls": [
    {
     "tool": "list_releases",
@@ -118,9 +118,9 @@
   "nu_script": "github list-releases --repo acme/api | where prerelease == false | sort-by published_at --reverse | first | select tag name author",
   "js_script": "const rels = await tools.github.list_releases({ repo: \"acme/api\" });\nconst r = rels.filter(x => !x.prerelease).sort((a, b) => b.published_at.localeCompare(a.published_at))[0];\nreturn { tag: r.tag, name: r.name, author: r.author };",
   "expected": {
-   "tag": "v2.1.0",
-   "name": "acme/api v2.1.0",
-   "author": "alice"
+   "tag": "v2.4.0",
+   "name": "acme/api v2.4.0",
+   "author": "ivan"
   }
  },
  {
@@ -144,7 +144,7 @@
  },
  {
   "id": "busiest_repo",
-  "prompt": "Which of the three repos has the most open issues? Return repo and open_issues.",
+  "prompt": "Which of acme/api, acme/web and beta/worker has the most open issues? Return repo and open_issues.",
   "direct_calls": [
    {
     "tool": "repo_stats",

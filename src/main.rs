@@ -37,6 +37,24 @@ enum Cmd {
         #[arg(default_value = "")]
         query: String,
     },
+    /// Serve the mock tools over MCP stdio.
+    Mcp {
+        /// `direct` exposes all tools; `nu` exposes search_tools + execute_nu.
+        #[arg(long, default_value = "direct")]
+        mode: String,
+    },
+    /// Run the benchmark with OpenCode as the agent (real LLM + real MCP).
+    AgentBench {
+        /// OpenCode model id, provider/model.
+        #[arg(long, default_value = nucage::agent_bench::DEFAULT_MODEL)]
+        model: String,
+        /// Run only these task ids (repeatable).
+        #[arg(long = "task")]
+        tasks: Vec<String>,
+        /// Per-run timeout in seconds.
+        #[arg(long, default_value_t = 240)]
+        timeout_secs: u64,
+    },
 }
 
 fn main() -> Result<()> {
@@ -127,6 +145,72 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&search_catalog(&catalog, &query))?
+            );
+        }
+        Cmd::Mcp { mode } => {
+            nucage::mcp::serve(nucage::mcp::McpMode::parse(&mode)?)?;
+        }
+        Cmd::AgentBench {
+            model,
+            tasks,
+            timeout_secs,
+        } => {
+            let report = nucage::agent_bench::run(&model, &tasks, timeout_secs)?;
+            let dir = nucage::agent_bench::save(&report)?;
+            println!(
+                "OpenCode agent benchmark — model {} — {} tasks",
+                report.model, report.totals.tasks
+            );
+            println!(
+                "{:<20} {:>7} {:>12} {:>9} {:>8} {:>7}",
+                "condition", "pass", "prompt tok", "out tok", "turns", "tools"
+            );
+            let x = &report.totals;
+            for (name, passed, prompt, output, turns, tools) in [
+                (
+                    "direct",
+                    x.direct_passed,
+                    x.direct_prompt_tokens,
+                    x.direct_output_tokens,
+                    x.direct_turns,
+                    x.direct_tool_calls,
+                ),
+                (
+                    "opencode-codemode",
+                    x.opencode_passed,
+                    x.opencode_prompt_tokens,
+                    x.opencode_output_tokens,
+                    x.opencode_turns,
+                    x.opencode_tool_calls,
+                ),
+                (
+                    "nucage",
+                    x.nucage_passed,
+                    x.nucage_prompt_tokens,
+                    x.nucage_output_tokens,
+                    x.nucage_turns,
+                    x.nucage_tool_calls,
+                ),
+            ] {
+                println!(
+                    "{:<20} {:>4}/{:<2} {:>12} {:>9} {:>8} {:>7}",
+                    name, passed, x.tasks, prompt, output, turns, tools
+                );
+            }
+            println!(
+                "\nprompt-token savings vs direct: opencode {:.1}% | nucage {:.1}%",
+                x.opencode_savings_pct, x.nucage_savings_pct
+            );
+            for t in &report.tasks {
+                for r in [&t.direct, &t.opencode, &t.nucage] {
+                    if let Some(e) = &r.error {
+                        println!("{} {}: {}", t.id, r.condition.name(), e);
+                    }
+                }
+            }
+            println!(
+                "\nwrote {}/agent-latest.json and agent-latest.md",
+                dir.display()
             );
         }
     }
