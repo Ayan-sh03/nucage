@@ -17,6 +17,19 @@ pub struct ToolParam {
     pub required: bool,
     #[serde(default)]
     pub desc: String,
+    /// Original upstream argument name when the Nushell flag had to be sanitized.
+    #[serde(default)]
+    pub arg_name: String,
+}
+
+impl ToolParam {
+    pub fn argument_name(&self) -> &str {
+        if self.arg_name.is_empty() {
+            &self.name
+        } else {
+            &self.arg_name
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +83,7 @@ pub struct Task {
 
 pub struct ToolRegistry {
     data: Value,
+    upstreams: Option<crate::upstream::Upstreams>,
     calls: AtomicUsize,
 }
 
@@ -80,8 +94,26 @@ impl ToolRegistry {
         let data: Value = serde_json::from_str(&text)?;
         Ok(Self {
             data,
+            upstreams: None,
             calls: AtomicUsize::new(0),
         })
+    }
+
+    /// Load the mock backend, or connect to real upstream MCP servers.
+    pub fn load_with_upstreams(upstreams: Option<&Path>) -> Result<(Self, Catalog)> {
+        if let Some(path) = upstreams {
+            let upstreams = crate::upstream::Upstreams::connect(path)?;
+            let catalog = upstreams.catalog().clone();
+            let registry = Self {
+                data: Value::Null,
+                upstreams: Some(upstreams),
+                calls: AtomicUsize::new(0),
+            };
+            return Ok((registry, catalog));
+        }
+        let registry = Self::load(Self::default_path())?;
+        let catalog = Catalog::load(Catalog::default_path())?;
+        Ok((registry, catalog))
     }
 
     pub fn default_path() -> String {
@@ -98,6 +130,9 @@ impl ToolRegistry {
 
     pub fn call(&self, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(upstreams) = &self.upstreams {
+            return upstreams.call(op, args);
+        }
         let repo = args.get("repo").and_then(Value::as_str);
         let state = args.get("state").and_then(Value::as_str);
         let label = args.get("label").and_then(Value::as_str);

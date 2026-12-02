@@ -1,0 +1,8 @@
+{
+  "servers": {
+    "everything": {
+      "type": "stdio",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-everything"]
+    }
+  }
+}

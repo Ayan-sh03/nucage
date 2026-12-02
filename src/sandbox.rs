@@ -7,7 +7,7 @@ use nu_protocol::ast::{Expr, Expression, RecordItem};
 use nu_protocol::debugger::WithoutDebug;
 use nu_protocol::engine::{Call, Command, EngineState, Stack, StateWorkingSet};
 use nu_protocol::{
-    Category, IntoPipelineData, PipelineData, ShellError, Signature, Span, SyntaxShape, Type,
+    Category, IntoPipelineData, PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value,
 };
 use serde_json::{Map, Value as JsonValue};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,7 +37,9 @@ impl Command for ApiCommand {
         for p in &self.def.params {
             let shape = match p.kind.as_str() {
                 "int" | "integer" => SyntaxShape::Int,
+                "float" | "number" => SyntaxShape::Number,
                 "bool" | "boolean" => SyntaxShape::Boolean,
+                "any" => SyntaxShape::Any,
                 _ => SyntaxShape::String,
             };
             sig = sig.named(p.name.clone(), shape, p.desc.clone(), None);
@@ -63,17 +65,39 @@ impl Command for ApiCommand {
                     .get_flag::<i64>(engine_state, stack, &p.name)
                     .map_err(to_shell_err)?
                     .map(JsonValue::from),
+                "float" | "number" => call
+                    .get_flag::<f64>(engine_state, stack, &p.name)
+                    .map_err(to_shell_err)?
+                    .and_then(|n| serde_json::Number::from_f64(n))
+                    .map(JsonValue::Number),
                 "bool" | "boolean" => call
                     .get_flag::<bool>(engine_state, stack, &p.name)
                     .map_err(to_shell_err)?
                     .map(JsonValue::Bool),
+                "any" => {
+                    let value = call
+                        .get_flag::<Value>(engine_state, stack, &p.name)
+                        .map_err(to_shell_err)?;
+                    match value {
+                        Some(value) => {
+                            Some(nu_to_json(&value).map_err(|e| ShellError::GenericError {
+                                error: "cannot convert argument".into(),
+                                msg: e,
+                                span: Some(call.head),
+                                help: None,
+                                inner: vec![],
+                            })?)
+                        }
+                        None => None,
+                    }
+                }
                 _ => call
                     .get_flag::<String>(engine_state, stack, &p.name)
                     .map_err(to_shell_err)?
                     .map(JsonValue::String),
             };
             if let Some(v) = found {
-                args.insert(p.name.clone(), v);
+                args.insert(p.argument_name().to_string(), v);
             } else if p.required {
                 return Err(ShellError::GenericError {
                     error: format!("missing required flag --{}", p.name),

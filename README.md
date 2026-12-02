@@ -73,6 +73,45 @@ nucage mcp --mode direct
 Add the server to your MCP client. The client starts `nucage` and talks to it
 over stdin and stdout.
 
+## Use a real MCP server
+
+`nucage` can connect to real upstream MCP servers over stdio. Put the servers in
+a JSON file.
+
+```json
+{
+  "servers": {
+    "everything": {
+      "type": "stdio",
+      "command": ["npx", "-y", "@modelcontextprotocol/server-everything"]
+    }
+  }
+}
+```
+
+Load the real tools:
+
+```bash
+cargo run --release -- tools --upstreams examples/upstreams.json
+```
+
+Call a real tool from Nushell:
+
+```bash
+cargo run --release -- exec --upstreams examples/upstreams.json \
+  --script 'everything echo --message "hello"'
+```
+
+Or serve the real tools to an agent:
+
+```bash
+cargo run --release -- mcp --mode nu --upstreams examples/upstreams.json
+```
+
+`nucage` reads each upstream `tools/list` schema. It adds each tool as a typed
+Nushell command with the server name as the namespace. For example,
+`everything echo` maps to the upstream `echo` tool.
+
 ## Sandbox rules
 
 The sandbox has these rules:

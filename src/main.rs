@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use nucage::{search_catalog, Catalog, Sandbox, ToolRegistry};
+use nucage::{search_catalog, Sandbox, ToolRegistry};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,17 +31,26 @@ enum Cmd {
         /// Read the script from a file.
         #[arg(long, conflicts_with = "script")]
         file: Option<PathBuf>,
+        /// JSON config with real upstream MCP servers.
+        #[arg(long)]
+        upstreams: Option<PathBuf>,
     },
     /// Show the upstream tool catalog, optionally filtered by query.
     Tools {
         #[arg(default_value = "")]
         query: String,
+        /// JSON config with real upstream MCP servers.
+        #[arg(long)]
+        upstreams: Option<PathBuf>,
     },
-    /// Serve the mock tools over MCP stdio.
+    /// Serve the tools over MCP stdio.
     Mcp {
         /// `direct` exposes all tools; `nu` exposes search_tools + execute_nu.
         #[arg(long, default_value = "direct")]
         mode: String,
+        /// JSON config with real upstream MCP servers.
+        #[arg(long)]
+        upstreams: Option<PathBuf>,
     },
     /// Run the benchmark with OpenCode as the agent (real LLM + real MCP).
     AgentBench {
@@ -116,7 +125,11 @@ fn main() -> Result<()> {
                 println!("\nwrote bench/results/latest.json and latest.md");
             }
         }
-        Cmd::Exec { script, file } => {
+        Cmd::Exec {
+            script,
+            file,
+            upstreams,
+        } => {
             let script = match (script, file) {
                 (Some(s), _) => s,
                 (None, Some(path)) => fs::read_to_string(&path)
@@ -129,9 +142,8 @@ fn main() -> Result<()> {
                 }
             };
 
-            let registry = Arc::new(ToolRegistry::load(ToolRegistry::default_path())?);
-            let catalog = Catalog::load(Catalog::default_path())?;
-            let sandbox = Sandbox::new(registry, catalog)?;
+            let (registry, catalog) = ToolRegistry::load_with_upstreams(upstreams.as_deref())?;
+            let sandbox = Sandbox::new(Arc::new(registry), catalog)?;
             match sandbox.execute(&script) {
                 Ok(out) => println!("{}", out.json),
                 Err(e) => {
@@ -140,15 +152,15 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Tools { query } => {
-            let catalog = Catalog::load(Catalog::default_path())?;
+        Cmd::Tools { query, upstreams } => {
+            let (_registry, catalog) = ToolRegistry::load_with_upstreams(upstreams.as_deref())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&search_catalog(&catalog, &query, false))?
             );
         }
-        Cmd::Mcp { mode } => {
-            nucage::mcp::serve(nucage::mcp::McpMode::parse(&mode)?)?;
+        Cmd::Mcp { mode, upstreams } => {
+            nucage::mcp::serve(nucage::mcp::McpMode::parse(&mode)?, upstreams.as_deref())?;
         }
         Cmd::AgentBench {
             model,

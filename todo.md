@@ -11,7 +11,7 @@ Every item below is prefixed with DONE or NOT DONE.
 
 ## How the system works
 
-- NOT DONE: Load upstream MCP schemas at startup by connecting to one or more real MCP servers.
+- DONE: Load upstream MCP schemas at startup by connecting to one or more real MCP servers over stdio.
 - DONE: Register upstream-style tools as typed Nushell commands with flags and help text.
 - DONE: Expose only `search_tools` and `execute_nu` over MCP.
 - DONE: Run one Nushell script in the sandbox and return only the final value.
@@ -35,7 +35,8 @@ github list-prs --repo acme/api --state open
 | Embedded engine | `nu-engine`, `nu-parser`, `nu-protocol` | DONE |
 | Safe builtins | `nu-cmd-lang` + explicit `nu-command` allowlist | DONE |
 | MCP protocol server | `rmcp` stdio server | DONE |
-| Upstream MCP client | `rmcp` client + real server bridge | NOT DONE |
+| Upstream MCP client | `rmcp` client + real stdio server bridge | DONE |
+| Remote HTTP upstream | `rmcp` Streamable HTTP client | NOT DONE |
 | Async runtime | `tokio` | DONE |
 | JSON conversion | `serde_json` | DONE |
 | Structured errors | `miette` | NOT DONE |
@@ -64,7 +65,7 @@ github list-prs --repo acme/api --state open
 - DONE: Convert upstream JSON objects into Nushell records and tables.
 - NOT DONE: Return structured `miette` parse errors so the agent can fix syntax in one retry.
 - NOT DONE: Log every tool call, execution time, and output byte count with `tracing`.
-- NOT DONE: Add the 12-line Nushell syntax guide to the `execute_nu` description.
+- DONE: Add the Nushell cheat sheet to the `execute_nu` description.
 - NOT DONE: Test that an agent fixes a syntax error on retry.
 - NOT DONE: Test a 5 MB upstream payload.
 - DONE: Add pure commands: `math sum/avg/min/max`, `str trim/contains/downcase/replace`, `split row`, `into int/float/string`, `compact`, `reverse`, and related filters.
@@ -84,8 +85,8 @@ github list-prs --repo acme/api --state open
 - DONE: `rmcp` server over stdio.
 - DONE: Map catalog JSON schemas into Nushell `Signature` definitions.
 - DONE: Expose `search_tools` and `execute_nu`.
-- NOT DONE: `rmcp` client for real upstream MCP servers.
-- NOT DONE: Load real upstream schemas at startup.
+- DONE: `rmcp` client for real upstream MCP servers over stdio.
+- DONE: Load real upstream schemas at startup and compile them into Nushell commands.
 - DONE: Connect OpenCode to the server and run real agent sessions.
 
 ### Hardening and DX

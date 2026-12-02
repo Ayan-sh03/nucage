@@ -29,10 +29,9 @@ impl McpMode {
 }
 
 /// Start the rmcp server on stdio and run until the client closes the pipe.
-pub fn serve(mode: McpMode) -> Result<()> {
-    let registry = Arc::new(ToolRegistry::load(ToolRegistry::default_path())?);
-    let catalog = Catalog::load(Catalog::default_path())?;
-    let sandbox = Arc::new(Sandbox::new(registry, catalog.clone())?);
+pub fn serve(mode: McpMode, upstreams: Option<&std::path::Path>) -> Result<()> {
+    let (registry, catalog) = ToolRegistry::load_with_upstreams(upstreams)?;
+    let sandbox = Arc::new(Sandbox::new(Arc::new(registry), catalog.clone())?);
     let handler = NucageServer {
         mode,
         catalog,
@@ -137,12 +136,20 @@ impl ServerHandler for NucageServer {
             },
             McpMode::Direct => {
                 let map = args.as_object().cloned().unwrap_or_default();
-                // Direct calls are cheap and use only in-memory mock data.
-                match self.sandbox.registry().call(&request.name, &map) {
-                    Ok(value) => {
+                let registry = self.sandbox.registry().clone();
+                let name = request.name.to_string();
+                // Upstream calls block on their own runtime, so keep the async
+                // server runtime free.
+                let result = tokio::task::spawn_blocking(move || registry.call(&name, &map)).await;
+                match result {
+                    Ok(Ok(value)) => {
                         Ok(text_result(serde_json::to_string(&value).unwrap_or_default()).into())
                     }
-                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
+                    Ok(Err(e)) => Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
+                    Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "upstream call task failed: {e}"
+                    ))])
+                    .into()),
                 }
             }
         }

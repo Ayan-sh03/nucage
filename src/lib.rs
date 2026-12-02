@@ -3,6 +3,7 @@ pub mod bench;
 pub mod data;
 pub mod mcp;
 pub mod sandbox;
+pub mod upstream;
 pub mod value;
 
 pub use bench::{render_markdown, run as run_bench};
