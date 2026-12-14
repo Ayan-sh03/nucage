@@ -19,8 +19,11 @@ pub struct ToolParam {
     #[serde(default)]
     pub desc: String,
     /// Original upstream argument name when the Nushell flag had to be sanitized.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub arg_name: String,
+    /// Full JSON Schema property definition preserved from upstream MCP tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_schema: Option<Value>,
 }
 
 impl ToolParam {
