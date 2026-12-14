@@ -283,7 +283,7 @@ TASKS = [
         "id": "pr_triage",
         "prompt": "In acme/api, list the 5 most recently updated open, non-draft pull requests. Return only number, title and author.",
         "direct_calls": [{"tool": "list_prs", "args": {"repo": "acme/api", "state": "open"}}],
-        "nu_script": 'github list-prs --repo acme/api --state open | where draft == false | sort-by updated_at --reverse | first 5 | select number title author',
+        "nu_script": 'github list-prs --repo "acme/api" --state open | where not draft | sort-by updated_at --reverse | first 5 | select number title author',
         "js_script": 'const prs = await tools.github.list_prs({ repo: "acme/api", state: "open" });\n'
         'return prs.filter(p => !p.draft)\n'
         '  .sort((a, b) => b.updated_at.localeCompare(a.updated_at))\n'
@@ -297,10 +297,7 @@ TASKS = [
         "direct_calls": [
             {"tool": "list_issues", "args": {"repo": r, "state": "open", "label": "bug"}} for r in repos
         ],
-        "nu_script": 'let a = (github list-issues --repo acme/api --state open --label bug)\n'
-        'let b = (github list-issues --repo acme/web --state open --label bug)\n'
-        'let c = (github list-issues --repo beta/worker --state open --label bug)\n'
-        '$a | append $b | append $c | length',
+        "nu_script": '["acme/api" "acme/web" "beta/worker"] | each {|r| github list-issues --repo $r --state open --label bug} | flatten | length',
         "js_script": 'const repos = ["acme/api", "acme/web", "beta/worker"];\n'
         'const all = [];\n'
         'for (const repo of repos) all.push(...await tools.github.list_issues({ repo, state: "open", label: "bug" }));\n'
@@ -311,10 +308,7 @@ TASKS = [
         "id": "top_committer",
         "prompt": "Across acme/api, acme/web and beta/worker, return the login of the user with the most commits and their commit count.",
         "direct_calls": [{"tool": "list_commits", "args": {"repo": r}} for r in repos],
-        "nu_script": '[ (github list-commits --repo acme/api) (github list-commits --repo acme/web) (github list-commits --repo beta/worker) ]\n'
-        '| flatten | group-by author | transpose user commits\n'
-        '| each { |r| { user: $r.user, commits: ($r.commits | length) } }\n'
-        '| sort-by commits --reverse | first',
+        "nu_script": '["acme/api" "acme/web" "beta/worker"] | each {|r| github list-commits --repo $r} | flatten | get author | uniq -c | sort-by count --reverse | first | rename user commits',
         "js_script": 'const repos = ["acme/api", "acme/web", "beta/worker"];\n'
         'const counts = {};\n'
         'for (const repo of repos) for (const c of await tools.github.list_commits({ repo })) counts[c.author] = (counts[c.author] || 0) + 1;\n'
@@ -326,7 +320,7 @@ TASKS = [
         "id": "latest_release",
         "prompt": "Return the most recently published stable (non-prerelease) release of acme/api: tag, name and author.",
         "direct_calls": [{"tool": "list_releases", "args": {"repo": "acme/api"}}],
-        "nu_script": 'github list-releases --repo acme/api | where prerelease == false | sort-by published_at --reverse | first | select tag name author',
+        "nu_script": 'github list-releases --repo "acme/api" | where not prerelease | sort-by published_at --reverse | first | select tag name author',
         "js_script": 'const rels = await tools.github.list_releases({ repo: "acme/api" });\n'
         'const r = rels.filter(x => !x.prerelease).sort((a, b) => b.published_at.localeCompare(a.published_at))[0];\n'
         'return { tag: r.tag, name: r.name, author: r.author };',
@@ -345,8 +339,7 @@ TASKS = [
         "id": "busiest_repo",
         "prompt": "Which of acme/api, acme/web and beta/worker has the most open issues? Return repo and open_issues.",
         "direct_calls": [{"tool": "repo_stats", "args": {"repo": r}} for r in repos],
-        "nu_script": '[ (github repo-stats --repo acme/api) (github repo-stats --repo acme/web) (github repo-stats --repo beta/worker) ]\n'
-        '| sort-by open_issues --reverse | first | select repo open_issues',
+        "nu_script": '["acme/api" "acme/web" "beta/worker"] | each {|r| github repo-stats --repo $r} | sort-by open_issues --reverse | first | select repo open_issues',
         "js_script": 'const repos = ["acme/api", "acme/web", "beta/worker"];\n'
         'const stats = [];\n'
         'for (const repo of repos) stats.push(await tools.github.repo_stats({ repo }));\n'
