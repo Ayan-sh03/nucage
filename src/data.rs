@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 pub const MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -129,6 +130,28 @@ impl ToolRegistry {
     }
 
     pub fn call(&self, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        let started = Instant::now();
+        let result = self.call_impl(op, args);
+        match &result {
+            Ok(value) => tracing::info!(
+                tool = op,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                result_bytes = value.to_string().len(),
+                ok = true,
+                "tool call"
+            ),
+            Err(error) => tracing::warn!(
+                tool = op,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                ok = false,
+                error = %error,
+                "tool call"
+            ),
+        }
+        result
+    }
+
+    fn call_impl(&self, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if let Some(upstreams) = &self.upstreams {
             return upstreams.call(op, args);
@@ -315,27 +338,36 @@ pub fn load_tasks() -> Result<Vec<Task>> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Ten lines that cover the Nushell subset the sandbox exposes.
+/// Concise cheat sheet covering the sandboxed Nushell subset.
 pub const NU_CHEAT_SHEET: &str = "\
-1. Quote text values: \"acme/api\". Unquoted paths look like external commands.
-2. Lists: [1 2 3] or [\"a\" \"b\"]; records: {a: 1}.
-3. Pipe values with |. $in is the current pipeline value.
-4. Filter: where draft == false, or where {|r| $r.draft == false}.
-5. Pick: select number title, get repo, reject body.
-6. Sort and slice: sort-by updated_at --reverse, first 5, last, reverse.
-7. Transform: each {|r| ...}, flatten, compact, length.
-8. Aggregate: group-by author, uniq, uniq-by field, math sum/avg/min/max.
-9. Text: str trim/contains/downcase/replace, split row, into int/float/string.
-10. Bind with let x = (...), then use $x. Return the final value; do NOT pipe into to json.";
+Quote strings (\"acme/api\"); lists [\"a\" \"b\"], records {a: 1}, let x = (...), pipe | ($in).
+Batch: [\"a\" \"b\"] | each {|r| ...} | flatten (or par-each).
+Verbs: where, select, get, reject, sort-by -r, first/last/take/skip, group-by, items, uniq-by, reduce, join, math, str, into, length.
+Return final value; no OS commands.";
+
+/// Concise usage note for JS Code Mode (apples-to-apples counterpart to `NU_CHEAT_SHEET`).
+pub const JS_USAGE_NOTE: &str = "\
+Call tools via `await tools.<ns>.<fn>({...})`. Batch with `await Promise.all([...])`.
+Filter/aggregate in JS (`.filter`, `.map`, `.reduce`, `.sort`) and `return` the final JSON value; no fs/network/require.";
 
 /// Build the `execute_nu` description. Small catalogs inline every signature so
 /// the agent can skip the discovery turn. Large catalogs inline only namespaces.
 pub fn execute_nu_description(catalog: &Catalog) -> String {
     format!(
-        "Run one Nushell program that calls tools and returns only the final value as JSON. Do not use OS commands.\n\nCheat sheet:\n{}\n\nAvailable commands ({}):\n{}",
+        "Run one Nushell pipeline calling tools; returns final value as JSON.\n{}\nTools ({}):\n{}",
         NU_CHEAT_SHEET,
         catalog.tools.len(),
         catalog_index(catalog)
+    )
+}
+
+/// Build the `execute_js` description (apples-to-apples counterpart to `execute_nu_description`).
+pub fn execute_js_description(catalog: &Catalog) -> String {
+    format!(
+        "Run one async JS function body calling tools; returns final value as JSON.\n{}\nTools ({}):\n{}",
+        JS_USAGE_NOTE,
+        catalog.tools.len(),
+        js_catalog_index(catalog)
     )
 }
 
@@ -349,16 +381,18 @@ pub fn meta_tools_json(language: &str, catalog: Option<&Catalog>) -> Value {
     };
     let description = if language == "nu" {
         catalog.map(execute_nu_description).unwrap_or_else(|| {
-            "Run one Nushell program that returns only the final value as JSON.".to_string()
+            "Run one Nushell pipeline calling tools; returns final value as JSON.".to_string()
         })
     } else {
-        "Run one JavaScript async function. Use `await tools.github.list_prs({repo, state})`; return the final value.".to_string()
+        catalog.map(execute_js_description).unwrap_or_else(|| {
+            "Run one async JS function body calling tools (`await tools.<ns>.<fn>({...})`); returns final value as JSON.".to_string()
+        })
     };
     json!({
         "tools": [
             {
                 "name": "search_tools",
-                "description": "Search the upstream tool catalog by keyword. Returns compact one-line matches, or full schemas when one tool matches or detail is true.",
+                "description": "Search tools by keyword. Returns compact matches, or full schemas on single match or detail=true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -423,19 +457,62 @@ pub fn search_catalog(catalog: &Catalog, query: &str, detail: bool) -> Value {
 pub fn compact_tool_line(tool: &ToolDef) -> String {
     let mut line = tool.command.clone();
     for param in &tool.params {
-        line.push_str(&format!(" --{} <{}>", param.name, param.kind));
+        line.push_str(&format!(" --{} {}", param.name, param.kind));
     }
-    line.push_str(" — ");
+    line.push_str(" - ");
     line.push_str(&short_description(&tool.description));
     line
 }
 
+pub fn compact_js_tool_line(tool: &ToolDef) -> String {
+    let (ns, method) = js_tool_path(tool);
+    let params = tool
+        .params
+        .iter()
+        .map(|p| {
+            let opt = if p.required { "" } else { "?" };
+            format!("{}{}: {}", p.argument_name(), opt, js_param_type(&p.kind))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "tools.{ns}.{method}({{{params}}}) - {}",
+        short_description(&tool.description)
+    )
+}
+
+fn js_tool_path(tool: &ToolDef) -> (String, String) {
+    let ns = tool
+        .command
+        .split_whitespace()
+        .next()
+        .unwrap_or("tools")
+        .replace('-', "_");
+    let prefix = format!("{ns}_");
+    let method = tool
+        .op
+        .strip_prefix(&prefix)
+        .unwrap_or(&tool.op)
+        .to_string();
+    (ns, method)
+}
+
+fn js_param_type(kind: &str) -> &str {
+    match kind {
+        "int" | "integer" | "float" | "number" => "number",
+        "bool" | "boolean" => "boolean",
+        "any" => "any",
+        _ => "string",
+    }
+}
+
 fn short_description(text: &str) -> String {
-    let one_line = text.split(['\n', '.']).next().unwrap_or(text).trim();
-    if one_line.chars().count() <= 100 {
-        one_line.to_string()
+    const MAX_CHARS: usize = 160;
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX_CHARS {
+        one_line
     } else {
-        let mut cut: String = one_line.chars().take(100).collect();
+        let mut cut: String = one_line.chars().take(MAX_CHARS - 1).collect();
         cut.push('…');
         cut
     }
@@ -488,6 +565,41 @@ pub fn catalog_index(catalog: &Catalog) -> String {
                 namespace,
                 tools.len(),
                 names.join(", "),
+                suffix
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Inline index for `execute_js` (apples-to-apples counterpart to `catalog_index`).
+pub fn js_catalog_index(catalog: &Catalog) -> String {
+    const INLINE_LIMIT: usize = 30;
+    if catalog.tools.len() <= INLINE_LIMIT {
+        return catalog
+            .tools
+            .iter()
+            .map(compact_js_tool_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for tool in &catalog.tools {
+        let (ns, method) = js_tool_path(tool);
+        groups.entry(ns).or_default().push(method);
+    }
+
+    groups
+        .into_iter()
+        .map(|(ns, methods)| {
+            let shown: Vec<&str> = methods.iter().take(12).map(String::as_str).collect();
+            let suffix = if methods.len() > 12 { ", …" } else { "" };
+            format!(
+                "tools.{} ({}): {}{}",
+                ns,
+                methods.len(),
+                shown.join(", "),
                 suffix
             )
         })
@@ -598,7 +710,19 @@ mod catalog_index_tests {
     #[test]
     fn small_catalog_inlines_signatures() {
         let index = catalog_index(&cat());
-        assert!(index.contains("--repo <string>"));
+        assert!(index.contains("--repo string"));
+        assert!(
+            index.contains("Returns sha, message, author and date."),
+            "{index}"
+        );
+    }
+
+    #[test]
+    fn js_meta_tools_include_catalog_index() {
+        let meta = meta_tools_json("js", Some(&cat()));
+        let desc = meta["tools"][1]["description"].as_str().unwrap();
+        assert!(desc.contains("tools.github.list_issues("), "{desc}");
+        assert!(desc.contains("Returns sha, message, author and date."), "{desc}");
     }
 
     #[test]
@@ -614,6 +738,11 @@ mod catalog_index_tests {
         let index = catalog_index(&catalog);
         assert!(index.contains("github (10):"), "{index}");
         assert!(index.contains("bulk (25):"), "{index}");
-        assert!(!index.contains("--repo <string>"), "{index}");
+        assert!(!index.contains("--repo string"), "{index}");
+
+        let js_index = js_catalog_index(&catalog);
+        assert!(js_index.contains("tools.github (10):"), "{js_index}");
+        assert!(js_index.contains("tools.bulk (25):"), "{js_index}");
+        assert!(!js_index.contains("repo: string"), "{js_index}");
     }
 }
