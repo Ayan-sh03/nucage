@@ -1,21 +1,21 @@
 #!/usr/bin/env node
 // OpenCode-style JS Code Mode baseline: the same mock GitHub API exposed as
 // `tools.github.*`, one script per task, only the final value returned.
+//
+// Modes:
+//   node bench/js/runner.mjs <taskId>    One-shot task execution (cold start)
+//   node bench/js/runner.mjs --worker    Persistent JSONL stdin/stdout worker (warm)
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");
-const data = JSON.parse(readFileSync(join(root, "bench", "data", "github.json"), "utf8"));
+const defaultDataPath = join(root, "bench", "data", "github.json");
+let data = JSON.parse(readFileSync(defaultDataPath, "utf8"));
 const tasks = JSON.parse(readFileSync(join(root, "bench", "tasks.json"), "utf8"));
-
-const taskId = process.argv[2];
-const task = tasks.find((t) => t.id === taskId);
-if (!task) {
-  console.error(`unknown task: ${taskId}`);
-  process.exit(2);
-}
 
 const calls = [];
 const limit = (rows, n) => (typeof n === "number" ? rows.slice(0, Math.max(0, n)) : rows);
@@ -82,12 +82,95 @@ const tools = {
   github: Object.fromEntries(Object.keys(api).map((name) => [name, tool(name)])),
 };
 
-const started = performance.now();
+async function runScript(script) {
+  calls.length = 0;
+  const t0 = process.hrtime.bigint();
+  // Run inside a fresh Node.js VM context with a 10s timeout for sandbox parity
+  // with nucage's per-call isolated Nushell Stack + 10s timeout.
+  const result = await vm.runInNewContext(
+    `(async () => {\n${script}\n})()`,
+    { tools },
+    { timeout: 10_000 },
+  );
+  const execUs = Number(process.hrtime.bigint() - t0) / 1000;
+  return { result, callCount: calls.length, callsSnapshot: calls.slice(), execUs };
+}
+
+if (process.argv[2] === "--worker") {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const rawLine of rl) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    try {
+      const req = JSON.parse(line);
+      if (req.op === "ping") {
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, node_version: process.version, rss_bytes: process.memoryUsage().rss })}\n`,
+        );
+      } else if (req.op === "load_data") {
+        const target = req.path || defaultDataPath;
+        data = JSON.parse(readFileSync(target, "utf8"));
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, rss_bytes: process.memoryUsage().rss })}\n`,
+        );
+      } else if (req.op === "task") {
+        let script = req.script;
+        if (!script) {
+          const task = tasks.find((t) => t.id === req.id);
+          if (!task) {
+            process.stdout.write(`${JSON.stringify({ ok: false, error: `unknown task: ${req.id}` })}\n`);
+            continue;
+          }
+          script = task.js_script;
+        }
+        const { result, callCount, execUs } = await runScript(script);
+        process.stdout.write(
+          `${JSON.stringify({
+            ok: true,
+            result,
+            calls: callCount,
+            exec_us: Math.round(execUs),
+            rss_bytes: process.memoryUsage().rss,
+          })}\n`,
+        );
+      } else if (req.op === "exec") {
+        const { result, callCount, execUs } = await runScript(req.script);
+        process.stdout.write(
+          `${JSON.stringify({
+            ok: true,
+            result,
+            calls: callCount,
+            exec_us: Math.round(execUs),
+            rss_bytes: process.memoryUsage().rss,
+          })}\n`,
+        );
+      } else {
+        process.stdout.write(`${JSON.stringify({ ok: false, error: `unknown op: ${req.op}` })}\n`);
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      process.stdout.write(`${JSON.stringify({ ok: false, error: msg })}\n`);
+    }
+  }
+  process.exit(0);
+}
+
+const taskId = process.argv[2];
+const task = tasks.find((t) => t.id === taskId);
+if (!task) {
+  console.error(`unknown task: ${taskId}`);
+  process.exit(2);
+}
+
 try {
-  const fn = new Function("tools", `return (async () => {\n${task.js_script}\n})();`);
-  const result = await fn(tools);
+  const { result, callsSnapshot, execUs } = await runScript(task.js_script);
   process.stdout.write(
-    JSON.stringify({ result, calls, latency_ms: Math.round(performance.now() - started) }),
+    JSON.stringify({
+      result,
+      calls: callsSnapshot,
+      latency_ms: Math.round(execUs / 1000),
+      latency_us: Math.round(execUs),
+    }),
   );
 } catch (err) {
   console.error(err && err.stack ? err.stack : String(err));
