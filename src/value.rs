@@ -1,4 +1,4 @@
-use nu_protocol::{Record, Span, Value};
+use nu_protocol::{Record, ShellError, Span, Value};
 use serde_json::{Map, Value as JsonValue};
 
 pub fn json_to_nu(value: &JsonValue, span: Span) -> Value {
@@ -48,4 +48,14 @@ pub fn nu_to_json(value: &Value) -> Result<JsonValue, String> {
         Value::Date { val, .. } => JsonValue::String(val.to_rfc3339()),
         other => return Err(format!("cannot serialize {} to JSON", other.get_type())),
     })
+}
+
+/// Extract the first embedded `ShellError` inside a Nushell `Value` (e.g. from `par-each`).
+pub fn find_value_error(value: &Value) -> Option<&ShellError> {
+    match value {
+        Value::Error { error, .. } => Some(error.as_ref()),
+        Value::List { vals, .. } => vals.iter().find_map(find_value_error),
+        Value::Record { val, .. } => val.values().find_map(find_value_error),
+        _ => None,
+    }
 }
