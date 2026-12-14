@@ -165,7 +165,7 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
         return vec![
             Tool::new(
                 "search_tools",
-                "Search the upstream tool catalog by keyword. Returns compact one-line matches, or full schemas when one tool matches or detail is true.",
+                "Search tools by keyword. Returns compact matches, or full schemas on single match or detail=true.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -201,24 +201,59 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
 }
 
 fn tool_description(tool: &crate::data::ToolDef) -> String {
-    format!("{} Example: {}", tool.description, tool.example)
+    if tool.example.is_empty() {
+        tool.description.clone()
+    } else {
+        format!("{} Example: {}", tool.description, tool.example)
+    }
 }
 
 fn input_schema(tool: &crate::data::ToolDef) -> Map<String, Value> {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for p in &tool.params {
-        let kind = match p.kind.as_str() {
-            "int" | "integer" => "integer",
-            "bool" | "boolean" => "boolean",
-            _ => "string",
+        let key = p.argument_name().to_string();
+        let prop_schema = if let Some(raw) = &p.raw_schema {
+            let mut schema = raw.clone();
+            if let Some(obj) = schema.as_object_mut() {
+                if !p.desc.is_empty() && !obj.contains_key("description") {
+                    obj.insert("description".to_string(), Value::String(p.desc.clone()));
+                }
+            }
+            schema
+        } else {
+            let mut obj = Map::new();
+            match p.kind.as_str() {
+                "int" | "integer" => {
+                    obj.insert("type".to_string(), Value::String("integer".to_string()));
+                }
+                "float" | "number" => {
+                    obj.insert("type".to_string(), Value::String("number".to_string()));
+                }
+                "bool" | "boolean" => {
+                    obj.insert("type".to_string(), Value::String("boolean".to_string()));
+                }
+                "array" => {
+                    obj.insert("type".to_string(), Value::String("array".to_string()));
+                }
+                "object" => {
+                    obj.insert("type".to_string(), Value::String("object".to_string()));
+                }
+                "any" => {
+                    // Unconstrained JSON schema: accepts objects, arrays, numbers, strings, booleans, null.
+                }
+                _ => {
+                    obj.insert("type".to_string(), Value::String("string".to_string()));
+                }
+            }
+            if !p.desc.is_empty() {
+                obj.insert("description".to_string(), Value::String(p.desc.clone()));
+            }
+            Value::Object(obj)
         };
-        properties.insert(
-            p.name.clone(),
-            json!({ "type": kind, "description": p.desc }),
-        );
+        properties.insert(key.clone(), prop_schema);
         if p.required {
-            required.push(Value::String(p.name.clone()));
+            required.push(Value::String(key));
         }
     }
     json!({
