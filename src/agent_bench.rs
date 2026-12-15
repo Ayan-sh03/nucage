@@ -1,4 +1,4 @@
-use crate::data::{load_tasks, Task, MANIFEST_DIR};
+use crate::data::{load_tasks_for_suite, Suite, Task, MANIFEST_DIR};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -54,6 +54,7 @@ pub struct AgentResult {
     pub final_context_tokens: usize,
     pub turns: usize,
     pub tool_calls: usize,
+    pub tool_errors: usize,
     pub cost: f64,
     pub latency_ms: u128,
     pub answer: Value,
@@ -84,6 +85,9 @@ pub struct AgentTotals {
     pub direct_tool_calls: usize,
     pub opencode_tool_calls: usize,
     pub nucage_tool_calls: usize,
+    pub direct_tool_errors: usize,
+    pub opencode_tool_errors: usize,
+    pub nucage_tool_errors: usize,
     pub direct_passed: usize,
     pub opencode_passed: usize,
     pub nucage_passed: usize,
@@ -97,13 +101,14 @@ pub struct AgentTotals {
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentReport {
     pub model: String,
+    pub suite: String,
     pub generated_at: String,
     pub totals: AgentTotals,
     pub tasks: Vec<AgentTaskReport>,
 }
 
-pub fn run(model: &str, only: &[String], timeout_secs: u64) -> Result<AgentReport> {
-    let tasks: Vec<Task> = load_tasks()?
+pub fn run(model: &str, suite: Suite, only: &[String], timeout_secs: u64) -> Result<AgentReport> {
+    let tasks: Vec<Task> = load_tasks_for_suite(suite)?
         .into_iter()
         .filter(|t| only.is_empty() || only.iter().any(|id| id == &t.id))
         .collect();
@@ -112,19 +117,20 @@ pub fn run(model: &str, only: &[String], timeout_secs: u64) -> Result<AgentRepor
     }
 
     let binary = std::env::current_exe().context("resolving nucage binary")?;
-    let root = PathBuf::from("/tmp/opencode/nucage-agent-bench");
+    let root = PathBuf::from(format!("/tmp/opencode/nucage-agent-bench/{}", suite.name()));
     fs::create_dir_all(&root)?;
 
     let mut reports = Vec::new();
     for task in &tasks {
-        eprintln!("[agent-bench] {}", task.id);
-        let direct = run_one(Condition::Direct, task, &binary, &root, model, timeout_secs)?;
+        eprintln!("[agent-bench:{}] {}", suite.name(), task.id);
+        let direct = run_one(Condition::Direct, suite, task, &binary, &root, model, timeout_secs)?;
         eprintln!(
-            "  direct: passed={} prompt={} turns={}",
-            direct.passed, direct.prompt_tokens, direct.turns
+            "  direct: passed={} prompt={} turns={} errs={}",
+            direct.passed, direct.prompt_tokens, direct.turns, direct.tool_errors
         );
         let opencode = run_one(
             Condition::Opencode,
+            suite,
             task,
             &binary,
             &root,
@@ -132,13 +138,13 @@ pub fn run(model: &str, only: &[String], timeout_secs: u64) -> Result<AgentRepor
             timeout_secs,
         )?;
         eprintln!(
-            "  opencode-codemode: passed={} prompt={} turns={}",
-            opencode.passed, opencode.prompt_tokens, opencode.turns
+            "  opencode-codemode: passed={} prompt={} turns={} errs={}",
+            opencode.passed, opencode.prompt_tokens, opencode.turns, opencode.tool_errors
         );
-        let nucage = run_one(Condition::Nucage, task, &binary, &root, model, timeout_secs)?;
+        let nucage = run_one(Condition::Nucage, suite, task, &binary, &root, model, timeout_secs)?;
         eprintln!(
-            "  nucage: passed={} prompt={} turns={}",
-            nucage.passed, nucage.prompt_tokens, nucage.turns
+            "  nucage: passed={} prompt={} turns={} errs={}",
+            nucage.passed, nucage.prompt_tokens, nucage.turns, nucage.tool_errors
         );
         reports.push(AgentTaskReport {
             id: task.id.clone(),
@@ -159,6 +165,7 @@ pub fn run(model: &str, only: &[String], timeout_secs: u64) -> Result<AgentRepor
 
     Ok(AgentReport {
         model: model.to_string(),
+        suite: suite.name().to_string(),
         generated_at: format!(
             "unix:{}",
             std::time::SystemTime::now()
@@ -180,6 +187,9 @@ pub fn run(model: &str, only: &[String], timeout_secs: u64) -> Result<AgentRepor
             direct_tool_calls: sum(|r| r.direct.tool_calls),
             opencode_tool_calls: sum(|r| r.opencode.tool_calls),
             nucage_tool_calls: sum(|r| r.nucage.tool_calls),
+            direct_tool_errors: sum(|r| r.direct.tool_errors),
+            opencode_tool_errors: sum(|r| r.opencode.tool_errors),
+            nucage_tool_errors: sum(|r| r.nucage.tool_errors),
             direct_passed: passed(|r| r.direct.passed),
             opencode_passed: passed(|r| r.opencode.passed),
             nucage_passed: passed(|r| r.nucage.passed),
@@ -203,6 +213,7 @@ fn pct(baseline: usize, value: usize) -> f64 {
 
 fn run_one(
     condition: Condition,
+    suite: Suite,
     task: &Task,
     binary: &Path,
     root: &Path,
@@ -214,7 +225,7 @@ fn run_one(
         fs::remove_dir_all(&dir).ok();
     }
     fs::create_dir_all(&dir)?;
-    write_config(&dir, condition, binary)?;
+    write_config(&dir, condition, suite, binary)?;
 
     let prompt = format!(
         "{}\n\nReturn only one JSON value with this shape: {}. No prose, no code fences.",
@@ -283,7 +294,7 @@ fn run_one(
         .as_deref()
         .and_then(parse_json_answer)
         .unwrap_or(Value::Null);
-    let passed = answer == task.expected;
+    let passed = values_equal(&answer, &task.expected);
     let mut error = parsed.error;
     if error.is_none() && !passed {
         error = Some(format!(
@@ -309,6 +320,7 @@ fn run_one(
         final_context_tokens: parsed.final_context_tokens,
         turns: parsed.turns,
         tool_calls: parsed.tool_calls,
+        tool_errors: parsed.tool_errors,
         cost: parsed.cost,
         latency_ms,
         answer,
@@ -328,6 +340,7 @@ fn failed(condition: Condition, elapsed: Duration, error: String) -> AgentResult
         final_context_tokens: 0,
         turns: 0,
         tool_calls: 0,
+        tool_errors: 0,
         cost: 0.0,
         latency_ms: elapsed.as_millis(),
         answer: Value::Null,
@@ -335,13 +348,18 @@ fn failed(condition: Condition, elapsed: Duration, error: String) -> AgentResult
     }
 }
 
-fn write_config(dir: &Path, condition: Condition, binary: &Path) -> Result<()> {
-    let command = vec![
+fn write_config(dir: &Path, condition: Condition, suite: Suite, binary: &Path) -> Result<()> {
+    let mut command = vec![
         binary.display().to_string(),
         "mcp".to_string(),
         "--mode".to_string(),
         condition.server_mode().to_string(),
     ];
+    if suite != Suite::Default {
+        command.push("--suite".to_string());
+        command.push(suite.name().to_string());
+    }
+    let steps = if suite == Suite::Real { 12 } else { 8 };
     let config = json!({
         "$schema": "https://opencode.ai/config.json",
         "mcp": {
@@ -366,7 +384,7 @@ fn write_config(dir: &Path, condition: Condition, binary: &Path) -> Result<()> {
                     { "action": "execute", "resource": "*", "effect": "allow" },
                     { "action": "search", "resource": "*", "effect": "allow" }
                 ],
-                "steps": 8
+                "steps": steps
             }
         }
     });
@@ -384,6 +402,7 @@ struct ParsedEvents {
     final_context_tokens: usize,
     turns: usize,
     tool_calls: usize,
+    tool_errors: usize,
     cost: f64,
     answer: Option<String>,
     error: Option<String>,
@@ -411,6 +430,16 @@ fn parse_events(stdout: &str) -> ParsedEvents {
             }
             "tool_use" => {
                 parsed.tool_calls += 1;
+                let state = &event["part"]["state"];
+                let status_err = state["status"].as_str() == Some("error");
+                let output_err = state["output"]
+                    .as_str()
+                    .map(str::trim_start)
+                    .is_some_and(|s| s.starts_with("{\"kind\":") || s.starts_with("Error:"));
+                let has_err_field = state.get("error").is_some_and(|v| !v.is_null());
+                if status_err || output_err || has_err_field {
+                    parsed.tool_errors += 1;
+                }
             }
             "text" => {
                 if let Some(text) = event["part"]["text"].as_str() {
@@ -471,18 +500,41 @@ fn shape_of(value: &Value) -> Value {
     }
 }
 
+/// Strict structural JSON equality that treats numerically equal int/float values
+/// (e.g. `45` and `45.0`) as equal across JS, Python, and Nushell outputs.
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            x == y || x.as_f64().zip(y.as_f64()).is_some_and(|(fx, fy)| fx == fy)
+        }
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(xm), Value::Object(ym)) => {
+            xm.len() == ym.len()
+                && xm
+                    .iter()
+                    .all(|(k, xv)| ym.get(k).is_some_and(|yv| values_equal(xv, yv)))
+        }
+        _ => a == b,
+    }
+}
+
 pub fn render_markdown(report: &AgentReport) -> String {
     let mut s = String::new();
-    s.push_str("# nucage agent benchmark (OpenCode)\n\n");
+    s.push_str(&format!(
+        "# nucage agent benchmark (OpenCode — suite: {})\n\n",
+        report.suite
+    ));
     s.push_str(&format!(
         "Model: `{}`. Each task runs in a fresh OpenCode session with only the mock MCP tools enabled.\n\n",
         report.model
     ));
-    s.push_str("| Task | direct pass | oc-cm pass | nu pass | direct prompt | oc-cm prompt | nu prompt | direct turns | oc-cm turns | nu turns |\n");
+    s.push_str("| Task | direct pass | oc-cm pass | nu pass | direct prompt | oc-cm prompt | nu prompt | direct turns (err) | oc-cm turns (err) | nu turns (err) |\n");
     s.push_str("|---|:---:|:---:|:---:|---:|---:|---:|---:|---:|---:|\n");
     for t in &report.tasks {
         s.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} ({}) | {} ({}) | {} ({}) |\n",
             t.id,
             yn(t.direct.passed),
             yn(t.opencode.passed),
@@ -491,16 +543,21 @@ pub fn render_markdown(report: &AgentReport) -> String {
             t.opencode.prompt_tokens,
             t.nucage.prompt_tokens,
             t.direct.turns,
+            t.direct.tool_errors,
             t.opencode.turns,
+            t.opencode.tool_errors,
             t.nucage.turns,
+            t.nucage.tool_errors,
         ));
     }
     let x = &report.totals;
     s.push_str(&format!(
-        "| **total** | **{}/{}** | **{}/{}** | **{}/{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |\n",
+        "| **total** | **{}/{}** | **{}/{}** | **{}/{}** | **{}** | **{}** | **{}** | **{} ({})** | **{} ({})** | **{} ({})** |\n",
         x.direct_passed, x.tasks, x.opencode_passed, x.tasks, x.nucage_passed, x.tasks,
         x.direct_prompt_tokens, x.opencode_prompt_tokens, x.nucage_prompt_tokens,
-        x.direct_turns, x.opencode_turns, x.nucage_turns,
+        x.direct_turns, x.direct_tool_errors,
+        x.opencode_turns, x.opencode_tool_errors,
+        x.nucage_turns, x.nucage_tool_errors,
     ));
     s.push_str(&format!(
         "\nPrompt-token savings vs direct: OpenCode Code Mode **{:.1}%**, nucage **{:.1}%**.\n",
@@ -517,13 +574,22 @@ fn yn(value: bool) -> &'static str {
     }
 }
 
+pub fn result_stem(suite: &str) -> &'static str {
+    if suite == "real" {
+        "agent-real-latest"
+    } else {
+        "agent-latest"
+    }
+}
+
 pub fn save(report: &AgentReport) -> Result<PathBuf> {
     let dir = PathBuf::from(format!("{MANIFEST_DIR}/bench/results"));
     fs::create_dir_all(&dir)?;
+    let stem = result_stem(&report.suite);
     fs::write(
-        dir.join("agent-latest.json"),
+        dir.join(format!("{stem}.json")),
         serde_json::to_string_pretty(report)?,
     )?;
-    fs::write(dir.join("agent-latest.md"), render_markdown(report))?;
+    fs::write(dir.join(format!("{stem}.md")), render_markdown(report))?;
     Ok(dir)
 }
