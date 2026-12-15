@@ -1,0 +1,1618 @@
+{
+  "tools": [
+    {
+      "op": "github_list_repos",
+      "command": "github list-repos",
+      "description": "List repositories with optional team filter. Returns: repo, default_branch, team, language, stars, visibility.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Owning team key"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-repos --team platform",
+      "aliases": [
+        "github",
+        "repo",
+        "repository",
+        "list"
+      ]
+    },
+    {
+      "op": "github_get_repo",
+      "command": "github get-repo",
+      "description": "Get metadata and open counts for one repository. Returns: repo, default_branch, team, language, open_issues, open_prs, commits.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository, e.g. acme/api"
+        }
+      ],
+      "example": "github get-repo --repo \"acme/api\"",
+      "aliases": [
+        "github",
+        "repo",
+        "stats",
+        "info"
+      ]
+    },
+    {
+      "op": "github_list_prs",
+      "command": "github list-prs",
+      "description": "List pull requests with optional repo/state/author/label filters. Returns: repo, number, title, state, draft, author, head_sha, branch, labels, updated_at, created_at, body.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository, e.g. acme/api"
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "required": false,
+          "desc": "open, merged, or closed"
+        },
+        {
+          "name": "author",
+          "type": "string",
+          "required": false,
+          "desc": "Author login"
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "required": false,
+          "desc": "Filter by label"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-prs --repo \"acme/api\" --state open",
+      "aliases": [
+        "github",
+        "pr",
+        "pull",
+        "request",
+        "draft",
+        "head_sha"
+      ]
+    },
+    {
+      "op": "github_get_pr",
+      "command": "github get-pr",
+      "description": "Get a single pull request by repo and number. Returns full PR record with comments and body.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "number",
+          "type": "int",
+          "required": true,
+          "desc": "PR number"
+        }
+      ],
+      "example": "github get-pr --repo \"acme/api\" --number 1005",
+      "aliases": [
+        "github",
+        "pr",
+        "pull",
+        "detail"
+      ]
+    },
+    {
+      "op": "github_list_pr_reviews",
+      "command": "github list-pr-reviews",
+      "description": "List review comments for a pull request. Returns: author, created_at, body.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "number",
+          "type": "int",
+          "required": true,
+          "desc": "PR number"
+        }
+      ],
+      "example": "github list-pr-reviews --repo \"acme/api\" --number 1005",
+      "aliases": [
+        "github",
+        "pr",
+        "review",
+        "comment"
+      ]
+    },
+    {
+      "op": "github_list_issues",
+      "command": "github list-issues",
+      "description": "List GitHub issues across all or one repo with optional state/label/author/assignee filters. Returns: repo, number, title, state, labels, author, assignee, created_at, updated_at, body.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository, e.g. acme/api"
+        },
+        {
+          "name": "state",
+          "type": "string",
+          "required": false,
+          "desc": "open or closed"
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "required": false,
+          "desc": "Filter by label, e.g. security"
+        },
+        {
+          "name": "author",
+          "type": "string",
+          "required": false,
+          "desc": "Author login"
+        },
+        {
+          "name": "assignee",
+          "type": "string",
+          "required": false,
+          "desc": "Assignee login"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-issues --state open --label security",
+      "aliases": [
+        "github",
+        "issue",
+        "bug",
+        "security",
+        "label"
+      ]
+    },
+    {
+      "op": "github_get_issue",
+      "command": "github get-issue",
+      "description": "Get a single GitHub issue by repo and number. Returns full issue record.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "number",
+          "type": "int",
+          "required": true,
+          "desc": "Issue number"
+        }
+      ],
+      "example": "github get-issue --repo \"acme/api\" --number 205",
+      "aliases": [
+        "github",
+        "issue",
+        "detail"
+      ]
+    },
+    {
+      "op": "github_list_commits",
+      "command": "github list-commits",
+      "description": "List commits across all or one repo with optional author/branch filters. Returns: repo, sha, branch, message, author, date, additions, deletions, files_changed.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository, e.g. acme/api"
+        },
+        {
+          "name": "author",
+          "type": "string",
+          "required": false,
+          "desc": "Author login"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "required": false,
+          "desc": "Branch name"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-commits --repo \"acme/api\"",
+      "aliases": [
+        "github",
+        "commit",
+        "author",
+        "contributor",
+        "additions",
+        "deletions",
+        "lines"
+      ]
+    },
+    {
+      "op": "github_get_commit",
+      "command": "github get-commit",
+      "description": "Get a single commit by repo and sha. Returns commit record with additions and deletions.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        },
+        {
+          "name": "sha",
+          "type": "string",
+          "required": true,
+          "desc": "Commit SHA"
+        }
+      ],
+      "example": "github get-commit --repo \"acme/api\" --sha abcdef012345",
+      "aliases": [
+        "github",
+        "commit",
+        "sha"
+      ]
+    },
+    {
+      "op": "github_list_branches",
+      "command": "github list-branches",
+      "description": "List branches in a repository. Returns: repo, name, head_sha, protected.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": true,
+          "desc": "Repository"
+        }
+      ],
+      "example": "github list-branches --repo \"acme/api\"",
+      "aliases": [
+        "github",
+        "branch",
+        "ref"
+      ]
+    },
+    {
+      "op": "github_list_releases",
+      "command": "github list-releases",
+      "description": "List releases for all or one repository, newest first. Returns: repo, tag, name, author, published_at, prerelease, notes.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-releases --repo \"acme/api\"",
+      "aliases": [
+        "github",
+        "release",
+        "tag",
+        "version"
+      ]
+    },
+    {
+      "op": "github_search_code",
+      "command": "github search-code",
+      "description": "Search source code across repositories. Returns: repo, path, line, text.",
+      "params": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "desc": "Search text"
+        },
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Optional repository filter"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github search-code --query \"rate limit\"",
+      "aliases": [
+        "github",
+        "search",
+        "code",
+        "grep"
+      ]
+    },
+    {
+      "op": "github_list_users",
+      "command": "github list-users",
+      "description": "List organization engineers with optional team/role filter. Returns: login, name, team, role, email, timezone.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "role",
+          "type": "string",
+          "required": false,
+          "desc": "Role name"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "github list-users --team platform",
+      "aliases": [
+        "github",
+        "user",
+        "engineer",
+        "member",
+        "people"
+      ]
+    },
+    {
+      "op": "github_get_user",
+      "command": "github get-user",
+      "description": "Get one user profile by login. Returns: login, name, team, role, email, timezone.",
+      "params": [
+        {
+          "name": "login",
+          "type": "string",
+          "required": true,
+          "desc": "User login"
+        }
+      ],
+      "example": "github get-user --login alice",
+      "aliases": [
+        "github",
+        "user",
+        "profile"
+      ]
+    },
+    {
+      "op": "linear_list_tickets",
+      "command": "linear list-tickets",
+      "description": "List Linear tickets with optional team/service/status/priority/assignee filters. Returns: id, title, team, service, priority, status, assignee, labels, points, created_at, description.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Ticket team key"
+        },
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "open, in_progress, blocked, or done"
+        },
+        {
+          "name": "priority",
+          "type": "string",
+          "required": false,
+          "desc": "urgent, high, medium, or low"
+        },
+        {
+          "name": "assignee",
+          "type": "string",
+          "required": false,
+          "desc": "Assignee login"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "linear list-tickets --priority urgent",
+      "aliases": [
+        "linear",
+        "ticket",
+        "issue",
+        "priority",
+        "urgent",
+        "backlog"
+      ]
+    },
+    {
+      "op": "linear_get_ticket",
+      "command": "linear get-ticket",
+      "description": "Get a single Linear ticket by id. Returns full ticket record with description and comments.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Ticket id, e.g. ENG-101"
+        }
+      ],
+      "example": "linear get-ticket --id ENG-101",
+      "aliases": [
+        "linear",
+        "ticket",
+        "detail"
+      ]
+    },
+    {
+      "op": "linear_search_tickets",
+      "command": "linear search-tickets",
+      "description": "Search Linear tickets by text in title or description. Returns matching ticket records.",
+      "params": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "desc": "Search text"
+        },
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "Ticket status"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "linear search-tickets --query \"circuit breaker\"",
+      "aliases": [
+        "linear",
+        "search",
+        "ticket",
+        "find"
+      ]
+    },
+    {
+      "op": "linear_list_comments",
+      "command": "linear list-comments",
+      "description": "List comments on a Linear ticket. Returns: author, created_at, body.",
+      "params": [
+        {
+          "name": "ticket_id",
+          "type": "string",
+          "required": true,
+          "desc": "Ticket id, e.g. ENG-101"
+        }
+      ],
+      "example": "linear list-comments --ticket_id ENG-101",
+      "aliases": [
+        "linear",
+        "comment",
+        "ticket"
+      ]
+    },
+    {
+      "op": "linear_list_projects",
+      "command": "linear list-projects",
+      "description": "List Linear projects with optional team/status filter. Returns: id, name, team, status, lead, target_date, summary.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "in_progress, planned, or completed"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "linear list-projects --team platform",
+      "aliases": [
+        "linear",
+        "project",
+        "roadmap"
+      ]
+    },
+    {
+      "op": "linear_get_project",
+      "command": "linear get-project",
+      "description": "Get a single Linear project by id. Returns full project record.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Project id, e.g. PRJ-1"
+        }
+      ],
+      "example": "linear get-project --id PRJ-1",
+      "aliases": [
+        "linear",
+        "project",
+        "detail"
+      ]
+    },
+    {
+      "op": "linear_list_cycles",
+      "command": "linear list-cycles",
+      "description": "List Linear sprint cycles with optional team/active filter. Returns: id, team, name, start_date, end_date, active, completed_points, total_points.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "active",
+          "type": "bool",
+          "required": false,
+          "desc": "Filter by active cycle"
+        }
+      ],
+      "example": "linear list-cycles --active true",
+      "aliases": [
+        "linear",
+        "cycle",
+        "sprint"
+      ]
+    },
+    {
+      "op": "linear_list_teams",
+      "command": "linear list-teams",
+      "description": "List Linear engineering teams. Returns: key, name, lead, member_count, slack_channel.",
+      "params": [
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "linear list-teams",
+      "aliases": [
+        "linear",
+        "team"
+      ]
+    },
+    {
+      "op": "linear_get_team",
+      "command": "linear get-team",
+      "description": "Get a single Linear team record by key. Returns: key, name, lead, member_count, slack_channel.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": true,
+          "desc": "Team key, e.g. platform"
+        }
+      ],
+      "example": "linear get-team --team platform",
+      "aliases": [
+        "linear",
+        "team",
+        "detail"
+      ]
+    },
+    {
+      "op": "linear_list_labels",
+      "command": "linear list-labels",
+      "description": "List Linear ticket labels with usage counts. Returns: label, count.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Optional team key"
+        }
+      ],
+      "example": "linear list-labels",
+      "aliases": [
+        "linear",
+        "label",
+        "tag"
+      ]
+    },
+    {
+      "op": "linear_list_blocked",
+      "command": "linear list-blocked",
+      "description": "List blocked Linear tickets (status == blocked). Returns ticket records.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        }
+      ],
+      "example": "linear list-blocked --team platform",
+      "aliases": [
+        "linear",
+        "blocked",
+        "ticket"
+      ]
+    },
+    {
+      "op": "linear_team_backlog_stats",
+      "command": "linear team-backlog-stats",
+      "description": "Aggregate ticket counts by status and priority filtered by ticket.team (not cloud service ownership). Returns counts object.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": true,
+          "desc": "Ticket team key"
+        }
+      ],
+      "example": "linear team-backlog-stats --team platform",
+      "aliases": [
+        "linear",
+        "stats",
+        "backlog",
+        "summary"
+      ]
+    },
+    {
+      "op": "ci_list_runs",
+      "command": "ci list-runs",
+      "description": "List CI runs (newest created_at first) with optional repo/workflow/branch/status/commit_sha filters. Returns: id, repo, workflow, branch, commit_sha, status, duration_sec, failed_job, log_excerpt, created_at.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository, e.g. acme/api"
+        },
+        {
+          "name": "workflow",
+          "type": "string",
+          "required": false,
+          "desc": "Workflow name"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "required": false,
+          "desc": "Branch name, e.g. main"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "success, failure, or cancelled"
+        },
+        {
+          "name": "commit_sha",
+          "type": "string",
+          "required": false,
+          "desc": "Commit SHA"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "ci list-runs --repo \"acme/api\" --branch main --status success",
+      "aliases": [
+        "ci",
+        "run",
+        "build",
+        "workflow",
+        "pipeline",
+        "duration",
+        "failed"
+      ]
+    },
+    {
+      "op": "ci_get_run",
+      "command": "ci get-run",
+      "description": "Get a single CI run by id. Returns full CI run record including log_excerpt.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Run id, e.g. RUN-5001"
+        }
+      ],
+      "example": "ci get-run --id RUN-5001",
+      "aliases": [
+        "ci",
+        "run",
+        "detail"
+      ]
+    },
+    {
+      "op": "ci_get_run_logs",
+      "command": "ci get-run-logs",
+      "description": "Get log excerpt for a CI run. Returns: id, repo, workflow, status, failed_job, log_excerpt.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Run id"
+        }
+      ],
+      "example": "ci get-run-logs --id RUN-5001",
+      "aliases": [
+        "ci",
+        "log",
+        "output",
+        "error"
+      ]
+    },
+    {
+      "op": "ci_list_jobs",
+      "command": "ci list-jobs",
+      "description": "List individual jobs for a CI run. Returns: run_id, job, status, duration_sec.",
+      "params": [
+        {
+          "name": "run_id",
+          "type": "string",
+          "required": true,
+          "desc": "Run id"
+        }
+      ],
+      "example": "ci list-jobs --run_id RUN-5001",
+      "aliases": [
+        "ci",
+        "job",
+        "step"
+      ]
+    },
+    {
+      "op": "ci_list_workflows",
+      "command": "ci list-workflows",
+      "description": "List distinct CI workflows and overall run counts across all branches and statuses. Returns: workflow, total_runs, pass_rate.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Optional repository filter"
+        }
+      ],
+      "example": "ci list-workflows",
+      "aliases": [
+        "ci",
+        "workflow",
+        "pipeline"
+      ]
+    },
+    {
+      "op": "ci_get_latest_run",
+      "command": "ci get-latest-run",
+      "description": "Get the most recent CI run (by created_at) matching repo/commit_sha/branch/workflow. Returns single CI run or null.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "commit_sha",
+          "type": "string",
+          "required": false,
+          "desc": "Commit SHA"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "required": false,
+          "desc": "Branch name"
+        },
+        {
+          "name": "workflow",
+          "type": "string",
+          "required": false,
+          "desc": "Workflow name"
+        }
+      ],
+      "example": "ci get-latest-run --repo \"acme/api\" --commit_sha abcdef012345",
+      "aliases": [
+        "ci",
+        "latest",
+        "run",
+        "commit",
+        "status"
+      ]
+    },
+    {
+      "op": "ci_list_failed_runs",
+      "command": "ci list-failed-runs",
+      "description": "List failed CI runs (status == failure) newest first. Returns full CI run records.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "required": false,
+          "desc": "Branch"
+        },
+        {
+          "name": "workflow",
+          "type": "string",
+          "required": false,
+          "desc": "Workflow"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "ci list-failed-runs --repo \"acme/api\"",
+      "aliases": [
+        "ci",
+        "failed",
+        "failure",
+        "error",
+        "flaky"
+      ]
+    },
+    {
+      "op": "ci_list_artifacts",
+      "command": "ci list-artifacts",
+      "description": "List build artifacts uploaded by a CI run. Returns: run_id, name, size_kb.",
+      "params": [
+        {
+          "name": "run_id",
+          "type": "string",
+          "required": true,
+          "desc": "Run id"
+        }
+      ],
+      "example": "ci list-artifacts --run_id RUN-5001",
+      "aliases": [
+        "ci",
+        "artifact",
+        "bundle"
+      ]
+    },
+    {
+      "op": "ci_list_runners",
+      "command": "ci list-runners",
+      "description": "List CI runner fleet with optional status filter. Returns: id, arch, vcpu, ram_gb, status.",
+      "params": [
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "busy or idle"
+        }
+      ],
+      "example": "ci list-runners",
+      "aliases": [
+        "ci",
+        "runner",
+        "agent",
+        "fleet"
+      ]
+    },
+    {
+      "op": "ci_search_logs",
+      "command": "ci search-logs",
+      "description": "Search CI run log_excerpt text for a substring. Returns matching CI run records.",
+      "params": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "desc": "Log search query"
+        },
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "ci search-logs --query \"503\"",
+      "aliases": [
+        "ci",
+        "search",
+        "log",
+        "grep"
+      ]
+    },
+    {
+      "op": "ci_workflow_stats",
+      "command": "ci workflow-stats",
+      "description": "Compute run counts and average duration for one workflow with optional branch filter. Returns: workflow, total_runs, success_runs, failure_runs, avg_duration_sec.",
+      "params": [
+        {
+          "name": "workflow",
+          "type": "string",
+          "required": true,
+          "desc": "Workflow name"
+        },
+        {
+          "name": "branch",
+          "type": "string",
+          "required": false,
+          "desc": "Optional branch filter"
+        }
+      ],
+      "example": "ci workflow-stats --workflow e2e-cypress --branch main",
+      "aliases": [
+        "ci",
+        "workflow",
+        "stats",
+        "duration",
+        "slow"
+      ]
+    },
+    {
+      "op": "ci_list_flaky_tests",
+      "command": "ci list-flaky-tests",
+      "description": "List flaky test cases tracked over the last 30 days. Returns: repo, test, workflow, flake_rate_pct, failures_30d.",
+      "params": [
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "ci list-flaky-tests --repo \"acme/api\"",
+      "aliases": [
+        "ci",
+        "flaky",
+        "test"
+      ]
+    },
+    {
+      "op": "incidents_list",
+      "command": "incidents list",
+      "description": "List incidents with optional service/severity/status filters. Returns: id, service, severity, status, duration_min, started_at, resolved_at, commander, summary, stack_trace.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "required": false,
+          "desc": "P1, P2, P3, or P4"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "open, investigating, mitigated, or resolved"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "incidents list --severity P1",
+      "aliases": [
+        "incidents",
+        "incident",
+        "outage",
+        "severity",
+        "p1",
+        "p2",
+        "hotspot"
+      ]
+    },
+    {
+      "op": "incidents_get",
+      "command": "incidents get",
+      "description": "Get a single incident by id. Returns full incident record with stack_trace.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Incident id, e.g. INC-1001"
+        }
+      ],
+      "example": "incidents get --id INC-1001",
+      "aliases": [
+        "incidents",
+        "incident",
+        "detail"
+      ]
+    },
+    {
+      "op": "incidents_search",
+      "command": "incidents search",
+      "description": "Search incidents by text in summary or stack_trace. Returns matching incident records.",
+      "params": [
+        {
+          "name": "query",
+          "type": "string",
+          "required": true,
+          "desc": "Search text"
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "required": false,
+          "desc": "P1-P4"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "incidents search --query \"TimeoutError\"",
+      "aliases": [
+        "incidents",
+        "search",
+        "stack",
+        "trace",
+        "error"
+      ]
+    },
+    {
+      "op": "incidents_get_timeline",
+      "command": "incidents get-timeline",
+      "description": "Get event timeline for an incident. Returns: id, events ([{timestamp, actor, note}]).",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Incident id"
+        }
+      ],
+      "example": "incidents get-timeline --id INC-1001",
+      "aliases": [
+        "incidents",
+        "timeline",
+        "history"
+      ]
+    },
+    {
+      "op": "incidents_list_postmortems",
+      "command": "incidents list-postmortems",
+      "description": "List resolved incidents with postmortem summaries. Returns: incident_id, service, severity, duration_min, root_cause.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "required": false,
+          "desc": "Severity"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "incidents list-postmortems --severity P1",
+      "aliases": [
+        "incidents",
+        "postmortem",
+        "rca",
+        "root_cause"
+      ]
+    },
+    {
+      "op": "incidents_list_alerts",
+      "command": "incidents list-alerts",
+      "description": "List monitoring alerts with optional service/severity/status filter. Returns: id, service, severity, status, rule, triggered_at.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "required": false,
+          "desc": "critical, warning, info"
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": false,
+          "desc": "firing, acknowledged, resolved"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "incidents list-alerts --status firing",
+      "aliases": [
+        "incidents",
+        "alert",
+        "monitor",
+        "pager"
+      ]
+    },
+    {
+      "op": "incidents_get_oncall",
+      "command": "incidents get-oncall",
+      "description": "Get current on-call engineers by team or service. Returns: service, team, oncall.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        },
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        }
+      ],
+      "example": "incidents get-oncall --team platform",
+      "aliases": [
+        "incidents",
+        "oncall",
+        "responder",
+        "pager"
+      ]
+    },
+    {
+      "op": "incidents_list_schedules",
+      "command": "incidents list-schedules",
+      "description": "List on-call rotation schedules per team. Returns: team, primary, secondary, slack_channel.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        }
+      ],
+      "example": "incidents list-schedules",
+      "aliases": [
+        "incidents",
+        "schedule",
+        "rotation",
+        "oncall"
+      ]
+    },
+    {
+      "op": "incidents_list_escalations",
+      "command": "incidents list-escalations",
+      "description": "List escalation policies for services. Returns: service, team, tier, primary, lead.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        }
+      ],
+      "example": "incidents list-escalations",
+      "aliases": [
+        "incidents",
+        "escalation",
+        "policy"
+      ]
+    },
+    {
+      "op": "incidents_service_metrics",
+      "command": "incidents service-metrics",
+      "description": "Compute incident count and average duration across all severities for one service. Returns: service, total, p1_p2_count, open_count, avg_duration_min.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": true,
+          "desc": "Service name"
+        }
+      ],
+      "example": "incidents service-metrics --service checkout-svc",
+      "aliases": [
+        "incidents",
+        "metrics",
+        "mttr",
+        "stats"
+      ]
+    },
+    {
+      "op": "incidents_list_severities",
+      "command": "incidents list-severities",
+      "description": "Return incident counts grouped by severity (P1-P4) and open vs resolved status.",
+      "params": [],
+      "example": "incidents list-severities",
+      "aliases": [
+        "incidents",
+        "severity",
+        "summary",
+        "breakdown"
+      ]
+    },
+    {
+      "op": "cloud_list_services",
+      "command": "cloud list-services",
+      "description": "List cloud services with optional team/health/tier/repo filters. Returns: name, team, repo, health, tier, oncall, region, cpu_pct, mem_pct, description.",
+      "params": [
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Owning team key, e.g. platform"
+        },
+        {
+          "name": "health",
+          "type": "string",
+          "required": false,
+          "desc": "healthy, degraded, or down"
+        },
+        {
+          "name": "tier",
+          "type": "string",
+          "required": false,
+          "desc": "tier-1, tier-2, or tier-3"
+        },
+        {
+          "name": "repo",
+          "type": "string",
+          "required": false,
+          "desc": "Repository"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "cloud list-services --team platform",
+      "aliases": [
+        "cloud",
+        "service",
+        "team",
+        "owner",
+        "health",
+        "unhealthy"
+      ]
+    },
+    {
+      "op": "cloud_get_service",
+      "command": "cloud get-service",
+      "description": "Get details for one cloud service by name. Returns full service record.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": true,
+          "desc": "Service name"
+        }
+      ],
+      "example": "cloud get-service --service auth-gateway",
+      "aliases": [
+        "cloud",
+        "service",
+        "detail"
+      ]
+    },
+    {
+      "op": "cloud_list_deploys",
+      "command": "cloud list-deploys",
+      "description": "List deployments with optional service/env/deployer filters. Returns: id, service, version, env, deployer, deployed_at, commit_sha, status, notes.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "env",
+          "type": "string",
+          "required": false,
+          "desc": "prod, staging, or dev"
+        },
+        {
+          "name": "deployer",
+          "type": "string",
+          "required": false,
+          "desc": "Deployer login"
+        },
+        {
+          "name": "limit",
+          "type": "int",
+          "required": false,
+          "desc": "Max rows"
+        }
+      ],
+      "example": "cloud list-deploys --env prod",
+      "aliases": [
+        "cloud",
+        "deploy",
+        "deployment",
+        "release",
+        "rollout",
+        "prod",
+        "regression"
+      ]
+    },
+    {
+      "op": "cloud_get_deploy",
+      "command": "cloud get-deploy",
+      "description": "Get a single deployment by id. Returns full deploy record.",
+      "params": [
+        {
+          "name": "id",
+          "type": "string",
+          "required": true,
+          "desc": "Deploy id, e.g. DEP-1001"
+        }
+      ],
+      "example": "cloud get-deploy --id DEP-1001",
+      "aliases": [
+        "cloud",
+        "deploy",
+        "detail"
+      ]
+    },
+    {
+      "op": "cloud_list_environments",
+      "command": "cloud list-environments",
+      "description": "List deployment environments and active cluster counts. Returns: env, clusters, regions.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Optional service name"
+        }
+      ],
+      "example": "cloud list-environments",
+      "aliases": [
+        "cloud",
+        "env",
+        "environment"
+      ]
+    },
+    {
+      "op": "cloud_get_service_health",
+      "command": "cloud get-service-health",
+      "description": "Get health probe status and resource usage for one service. Returns: name, team, health, cpu_pct, mem_pct, region.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": true,
+          "desc": "Service name"
+        }
+      ],
+      "example": "cloud get-service-health --service edge-proxy",
+      "aliases": [
+        "cloud",
+        "health",
+        "status",
+        "probe"
+      ]
+    },
+    {
+      "op": "cloud_list_clusters",
+      "command": "cloud list-clusters",
+      "description": "List Kubernetes clusters with optional env/region filter. Returns: name, env, region, nodes, k8s_version.",
+      "params": [
+        {
+          "name": "env",
+          "type": "string",
+          "required": false,
+          "desc": "prod, staging, or dev"
+        },
+        {
+          "name": "region",
+          "type": "string",
+          "required": false,
+          "desc": "Cloud region"
+        }
+      ],
+      "example": "cloud list-clusters --env prod",
+      "aliases": [
+        "cloud",
+        "cluster",
+        "k8s",
+        "kubernetes"
+      ]
+    },
+    {
+      "op": "cloud_list_slos",
+      "command": "cloud list-slos",
+      "description": "List service SLO targets and remaining error budgets. Returns: service, team, target_pct, current_pct, error_budget_remaining_pct.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Service name"
+        },
+        {
+          "name": "team",
+          "type": "string",
+          "required": false,
+          "desc": "Team key"
+        }
+      ],
+      "example": "cloud list-slos --team payments",
+      "aliases": [
+        "cloud",
+        "slo",
+        "sla",
+        "budget",
+        "reliability"
+      ]
+    },
+    {
+      "op": "cloud_get_metrics",
+      "command": "cloud get-metrics",
+      "description": "Get live CPU, memory, and SLO snapshot for a service. Returns metrics object.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": true,
+          "desc": "Service name"
+        }
+      ],
+      "example": "cloud get-metrics --service checkout-svc",
+      "aliases": [
+        "cloud",
+        "metrics",
+        "cpu",
+        "memory",
+        "telemetry"
+      ]
+    },
+    {
+      "op": "cloud_list_configs",
+      "command": "cloud list-configs",
+      "description": "List non-secret runtime configuration entries for a service. Returns: service, env, key, value.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": true,
+          "desc": "Service name"
+        },
+        {
+          "name": "env",
+          "type": "string",
+          "required": false,
+          "desc": "prod, staging, or dev"
+        }
+      ],
+      "example": "cloud list-configs --service auth-gateway --env prod",
+      "aliases": [
+        "cloud",
+        "config",
+        "flag",
+        "setting"
+      ]
+    },
+    {
+      "op": "cloud_list_dependencies",
+      "command": "cloud list-dependencies",
+      "description": "List upstream/downstream service dependencies. Returns: service, depends_on.",
+      "params": [
+        {
+          "name": "service",
+          "type": "string",
+          "required": false,
+          "desc": "Optional service name"
+        }
+      ],
+      "example": "cloud list-dependencies --service checkout-svc",
+      "aliases": [
+        "cloud",
+        "dependency",
+        "graph",
+        "topology"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,387 @@
+[
+  {
+    "id": "flaky_ci_prs",
+    "prompt": "In repository acme/api, find open non-draft pull requests (state == \"open\", draft == false) whose latest CI run (matching commit_sha == pr.head_sha with the most recent created_at) has status == \"failure\". Return the top 5 sorted by PR updated_at descending, with fields: number, title, author, failed_job.",
+    "direct_calls": [
+      {
+        "tool": "github_list_prs",
+        "args": {
+          "repo": "acme/api",
+          "state": "open"
+        }
+      },
+      {
+        "tool": "ci_list_runs",
+        "args": {
+          "repo": "acme/api"
+        }
+      }
+    ],
+    "nu_script": "let latest = (ci list-runs --repo \"acme/api\" | sort-by created_at -r | uniq-by commit_sha | select commit_sha status failed_job)\ngithub list-prs --repo \"acme/api\" --state open\n| where not draft\n| join $latest head_sha commit_sha\n| where status == \"failure\"\n| sort-by updated_at -r\n| first 5\n| select number title author failed_job",
+    "js_script": "const [prs, runs] = await Promise.all([\n  tools.github.list_prs({ repo: \"acme/api\", state: \"open\" }),\n  tools.ci.list_runs({ repo: \"acme/api\" }),\n]);\nconst latest = new Map();\nfor (const r of [...runs].sort((a, b) => b.created_at.localeCompare(a.created_at))) {\n  if (!latest.has(r.commit_sha)) latest.set(r.commit_sha, r);\n}\nreturn prs\n  .filter(p => !p.draft && latest.get(p.head_sha)?.status === \"failure\")\n  .sort((a, b) => b.updated_at.localeCompare(a.updated_at))\n  .slice(0, 5)\n  .map(p => ({ number: p.number, title: p.title, author: p.author, failed_job: latest.get(p.head_sha).failed_job }));",
+    "expected": [
+      {
+        "number": 1027,
+        "title": "Compress audit log payloads with zstd",
+        "author": "ivan",
+        "failed_job": "unit-tests"
+      },
+      {
+        "number": 1024,
+        "title": "Harden JWT signature verification against alg=none",
+        "author": "heidi",
+        "failed_job": "migrations-check"
+      },
+      {
+        "number": 1019,
+        "title": "Fix memory leak in connection pool health probe",
+        "author": "sam",
+        "failed_job": "security-audit"
+      },
+      {
+        "number": 1017,
+        "title": "Add idempotency key validation to checkout API",
+        "author": "erin",
+        "failed_job": "docker-build"
+      },
+      {
+        "number": 1014,
+        "title": "Add adaptive concurrency limiter for ingress gateway",
+        "author": "ivan",
+        "failed_job": "clippy-lint"
+      }
+    ]
+  },
+  {
+    "id": "incident_hotspots",
+    "prompt": "Across all incidents (any status), filter to severity \"P1\" or \"P2\", group by service, and compute count and avg_duration_min (average duration_min rounded to 1 decimal place). Return the top 3 services sorted by count descending, tie-breaking by service ascending.",
+    "direct_calls": [
+      {
+        "tool": "incidents_list",
+        "args": {}
+      }
+    ],
+    "nu_script": "incidents list\n| where severity in [\"P1\" \"P2\"]\n| group-by service\n| items {|svc rows| {service: $svc, count: ($rows | length), avg_duration_min: ($rows | get duration_min | math avg | math round --precision 1)}}\n| sort-by service -r\n| sort-by count -r\n| first 3",
+    "js_script": "const incs = await tools.incidents.list({});\nconst g = {};\nfor (const i of incs) if (i.severity === \"P1\" || i.severity === \"P2\") (g[i.service] ||= []).push(i.duration_min);\nreturn Object.entries(g)\n  .map(([service, d]) => ({ service, count: d.length, avg_duration_min: Math.round((d.reduce((a, b) => a + b, 0) / d.length) * 10) / 10 }))\n  .sort((a, b) => b.count - a.count || a.service.localeCompare(b.service))\n  .slice(0, 3);",
+    "expected": [
+      {
+        "service": "checkout-svc",
+        "count": 17,
+        "avg_duration_min": 101.8
+      },
+      {
+        "service": "event-ingest",
+        "count": 11,
+        "avg_duration_min": 106.6
+      },
+      {
+        "service": "edge-proxy",
+        "count": 8,
+        "avg_duration_min": 144.4
+      }
+    ]
+  },
+  {
+    "id": "platform_urgent_tickets",
+    "prompt": "Find Linear tickets with status in [\"open\", \"in_progress\"] and priority in [\"urgent\", \"high\"] whose service is owned by team \"platform\" in cloud services (match by cloud service ownership, not ticket.team). Group by assignee and return [{assignee, count}] sorted by count descending then assignee ascending.",
+    "direct_calls": [
+      {
+        "tool": "cloud_list_services",
+        "args": {
+          "team": "platform"
+        }
+      },
+      {
+        "tool": "linear_list_tickets",
+        "args": {}
+      }
+    ],
+    "nu_script": "let svcs = (cloud list-services --team platform | get name)\nlinear list-tickets\n| where ($it.service in $svcs) and ($it.status in [\"open\" \"in_progress\"]) and ($it.priority in [\"urgent\" \"high\"])\n| group-by assignee\n| items {|a rows| {assignee: $a, count: ($rows | length)}}\n| sort-by assignee -r\n| sort-by count -r",
+    "js_script": "const [svcs, tickets] = await Promise.all([\n  tools.cloud.list_services({ team: \"platform\" }),\n  tools.linear.list_tickets({}),\n]);\nconst set = new Set(svcs.map(s => s.name));\nconst counts = {};\nfor (const t of tickets) {\n  if (set.has(t.service) && (t.status === \"open\" || t.status === \"in_progress\") && (t.priority === \"urgent\" || t.priority === \"high\")) {\n    counts[t.assignee] = (counts[t.assignee] || 0) + 1;\n  }\n}\nreturn Object.entries(counts)\n  .map(([assignee, count]) => ({ assignee, count }))\n  .sort((a, b) => b.count - a.count || a.assignee.localeCompare(b.assignee));",
+    "expected": [
+      {
+        "assignee": "bob",
+        "count": 3
+      },
+      {
+        "assignee": "alice",
+        "count": 2
+      },
+      {
+        "assignee": "carol",
+        "count": 1
+      },
+      {
+        "assignee": "dave",
+        "count": 1
+      },
+      {
+        "assignee": "maya",
+        "count": 1
+      }
+    ]
+  },
+  {
+    "id": "deploy_regressions",
+    "prompt": "Find production deployments (env == \"prod\") that match a P1 incident (severity == \"P1\", any status) on the same service and the same UTC date (first 10 characters YYYY-MM-DD of deployed_at and started_at). Return [{service, version, deployer, incident_id}] sorted by incident_id ascending.",
+    "direct_calls": [
+      {
+        "tool": "cloud_list_deploys",
+        "args": {
+          "env": "prod"
+        }
+      },
+      {
+        "tool": "incidents_list",
+        "args": {
+          "severity": "P1"
+        }
+      }
+    ],
+    "nu_script": "let p1s = (incidents list --severity P1 | each {|i| {key: $\"($i.service)|($i.started_at | str substring 0..9)\", incident_id: $i.id}})\ncloud list-deploys --env prod\n| insert key {|d| $\"($d.service)|($d.deployed_at | str substring 0..9)\"}\n| join $p1s key\n| sort-by incident_id\n| select service version deployer incident_id",
+    "js_script": "const [deploys, incs] = await Promise.all([\n  tools.cloud.list_deploys({ env: \"prod\" }),\n  tools.incidents.list({ severity: \"P1\" }),\n]);\nconst map = new Map(incs.map(i => [`${i.service}|${i.started_at.slice(0, 10)}`, i.id]));\nreturn deploys\n  .map(d => ({ d, incident_id: map.get(`${d.service}|${d.deployed_at.slice(0, 10)}`) }))\n  .filter(x => x.incident_id)\n  .map(({ d, incident_id }) => ({ service: d.service, version: d.version, deployer: d.deployer, incident_id }))\n  .sort((a, b) => a.incident_id.localeCompare(b.incident_id));",
+    "expected": [
+      {
+        "service": "auth-gateway",
+        "version": "v4.12.0",
+        "deployer": "alice",
+        "incident_id": "INC-1001"
+      },
+      {
+        "service": "checkout-svc",
+        "version": "v2.19.3",
+        "deployer": "erin",
+        "incident_id": "INC-1002"
+      },
+      {
+        "service": "edge-proxy",
+        "version": "v3.8.1",
+        "deployer": "bob",
+        "incident_id": "INC-1003"
+      },
+      {
+        "service": "payout-worker",
+        "version": "v1.42.0",
+        "deployer": "frank",
+        "incident_id": "INC-1004"
+      },
+      {
+        "service": "search-index",
+        "version": "v5.4.2",
+        "deployer": "ivan",
+        "incident_id": "INC-1005"
+      },
+      {
+        "service": "event-ingest",
+        "version": "v2.31.0",
+        "deployer": "maya",
+        "incident_id": "INC-1006"
+      },
+      {
+        "service": "secret-vault",
+        "version": "v1.18.4",
+        "deployer": "carol",
+        "incident_id": "INC-1007"
+      },
+      {
+        "service": "ssr-renderer",
+        "version": "v6.2.0",
+        "deployer": "quinn",
+        "incident_id": "INC-1008"
+      }
+    ]
+  },
+  {
+    "id": "heavy_contributors",
+    "prompt": "Across repositories acme/api, acme/web, and beta/worker, find the top 3 commit authors by total lines changed (sum of additions + deletions across all their commits). Return [{author, commits, lines}] sorted by lines descending (tie-break by author ascending).",
+    "direct_calls": [
+      {
+        "tool": "github_list_commits",
+        "args": {
+          "repo": "acme/api"
+        }
+      },
+      {
+        "tool": "github_list_commits",
+        "args": {
+          "repo": "acme/web"
+        }
+      },
+      {
+        "tool": "github_list_commits",
+        "args": {
+          "repo": "beta/worker"
+        }
+      }
+    ],
+    "nu_script": "[\"acme/api\" \"acme/web\" \"beta/worker\"]\n| each {|r| github list-commits --repo $r}\n| flatten\n| group-by author\n| items {|a rows| {author: $a, commits: ($rows | length), lines: (($rows | get additions | math sum) + ($rows | get deletions | math sum))}}\n| sort-by author -r\n| sort-by lines -r\n| first 3",
+    "js_script": "const repos = [\"acme/api\", \"acme/web\", \"beta/worker\"];\nconst lists = await Promise.all(repos.map(repo => tools.github.list_commits({ repo })));\nconst agg = {};\nfor (const c of lists.flat()) {\n  agg[c.author] ||= { author: c.author, commits: 0, lines: 0 };\n  agg[c.author].commits += 1;\n  agg[c.author].lines += c.additions + c.deletions;\n}\nreturn Object.values(agg).sort((a, b) => b.lines - a.lines || a.author.localeCompare(b.author)).slice(0, 3);",
+    "expected": [
+      {
+        "author": "carol",
+        "commits": 26,
+        "lines": 11890
+      },
+      {
+        "author": "alice",
+        "commits": 16,
+        "lines": 7692
+      },
+      {
+        "author": "bob",
+        "commits": 17,
+        "lines": 7513
+      }
+    ]
+  },
+  {
+    "id": "slow_ci_workflows",
+    "prompt": "Across all repositories, consider CI runs with status == \"success\" and branch == \"main\". Group by workflow and compute avg_sec (average duration_sec rounded to the nearest integer) and runs (count of matching runs). Return the top 3 workflows sorted by avg_sec descending (tie-break by workflow ascending) as [{workflow, avg_sec, runs}].",
+    "direct_calls": [
+      {
+        "tool": "ci_list_runs",
+        "args": {
+          "branch": "main",
+          "status": "success"
+        }
+      }
+    ],
+    "nu_script": "ci list-runs --branch main --status success\n| group-by workflow\n| items {|w rows| {workflow: $w, avg_sec: ($rows | get duration_sec | math avg | math round | into int), runs: ($rows | length)}}\n| sort-by workflow -r\n| sort-by avg_sec -r\n| first 3",
+    "js_script": "const runs = await tools.ci.list_runs({ branch: \"main\", status: \"success\" });\nconst g = {};\nfor (const r of runs) (g[r.workflow] ||= []).push(r.duration_sec);\nreturn Object.entries(g)\n  .map(([workflow, d]) => ({ workflow, avg_sec: Math.round(d.reduce((a, b) => a + b, 0) / d.length), runs: d.length }))\n  .sort((a, b) => b.avg_sec - a.avg_sec || a.workflow.localeCompare(b.workflow))\n  .slice(0, 3);",
+    "expected": [
+      {
+        "workflow": "perf-regression",
+        "avg_sec": 725,
+        "runs": 12
+      },
+      {
+        "workflow": "e2e-cypress",
+        "avg_sec": 625,
+        "runs": 16
+      },
+      {
+        "workflow": "integration-suite",
+        "avg_sec": 395,
+        "runs": 13
+      }
+    ]
+  },
+  {
+    "id": "stale_security_issues",
+    "prompt": "Across all repositories (acme/api, acme/web, beta/worker), find the 5 oldest open GitHub issues (state == \"open\") carrying label \"security\". Return [{repo, number, title, created_at}] sorted by created_at ascending.",
+    "direct_calls": [
+      {
+        "tool": "github_list_issues",
+        "args": {
+          "repo": "acme/api",
+          "state": "open",
+          "label": "security"
+        }
+      },
+      {
+        "tool": "github_list_issues",
+        "args": {
+          "repo": "acme/web",
+          "state": "open",
+          "label": "security"
+        }
+      },
+      {
+        "tool": "github_list_issues",
+        "args": {
+          "repo": "beta/worker",
+          "state": "open",
+          "label": "security"
+        }
+      }
+    ],
+    "nu_script": "github list-issues --state open --label security\n| sort-by created_at\n| first 5\n| select repo number title created_at",
+    "js_script": "const issues = await tools.github.list_issues({ state: \"open\", label: \"security\" });\nreturn issues\n  .sort((a, b) => a.created_at.localeCompare(b.created_at))\n  .slice(0, 5)\n  .map(({ repo, number, title, created_at }) => ({ repo, number, title, created_at }));",
+    "expected": [
+      {
+        "repo": "acme/api",
+        "number": 211,
+        "title": "API key prefix exposed in Prometheus metric label",
+        "created_at": "2026-02-15T15:58:05Z"
+      },
+      {
+        "repo": "acme/api",
+        "number": 250,
+        "title": "Missing RBAC check on bulk export endpoint",
+        "created_at": "2026-02-24T20:53:28Z"
+      },
+      {
+        "repo": "beta/worker",
+        "number": 478,
+        "title": "CSRF token validation fails on cross-origin preflight",
+        "created_at": "2026-03-17T13:22:23Z"
+      },
+      {
+        "repo": "acme/api",
+        "number": 219,
+        "title": "PII leaked in debug error trace when header malformed",
+        "created_at": "2026-03-17T13:23:11Z"
+      },
+      {
+        "repo": "acme/web",
+        "number": 296,
+        "title": "Race condition invalidating CDN cache purge",
+        "created_at": "2026-03-17T16:18:51Z"
+      }
+    ]
+  },
+  {
+    "id": "team_ops_summary",
+    "prompt": "For each engineering team owning services in cloud, compute an ops summary using the services owned by that team: open_incidents = count of incidents for the team's services with status in [\"open\", \"investigating\"]; urgent_tickets = count of Linear tickets for the team's services (matched by cloud service ownership, not ticket.team) with priority == \"urgent\" and status in [\"open\", \"in_progress\"]; unhealthy_services = count of the team's cloud services with health in [\"degraded\", \"down\"]. Return [{team, open_incidents, urgent_tickets, unhealthy_services}] sorted by open_incidents descending then team ascending.",
+    "direct_calls": [
+      {
+        "tool": "cloud_list_services",
+        "args": {}
+      },
+      {
+        "tool": "incidents_list",
+        "args": {}
+      },
+      {
+        "tool": "linear_list_tickets",
+        "args": {
+          "priority": "urgent"
+        }
+      }
+    ],
+    "nu_script": "let svcs = (cloud list-services)\nlet incs = (incidents list | where status in [\"open\" \"investigating\"])\nlet tks = (linear list-tickets --priority urgent | where status in [\"open\" \"in_progress\"])\n$svcs\n| group-by team\n| items {|team rows|\n    let names = ($rows | get name)\n    {\n      team: $team,\n      open_incidents: ($incs | where service in $names | length),\n      urgent_tickets: ($tks | where service in $names | length),\n      unhealthy_services: ($rows | where health in [\"degraded\" \"down\"] | length)\n    }\n  }\n| sort-by team -r\n| sort-by open_incidents -r",
+    "js_script": "const [svcs, incs, tks] = await Promise.all([\n  tools.cloud.list_services({}),\n  tools.incidents.list({}),\n  tools.linear.list_tickets({ priority: \"urgent\" }),\n]);\nconst openIncs = incs.filter(i => i.status === \"open\" || i.status === \"investigating\");\nconst openUrgent = tks.filter(t => t.status === \"open\" || t.status === \"in_progress\");\nconst byTeam = {};\nfor (const s of svcs) (byTeam[s.team] ||= []).push(s);\nreturn Object.entries(byTeam)\n  .map(([team, rows]) => {\n    const names = new Set(rows.map(r => r.name));\n    return {\n      team,\n      open_incidents: openIncs.filter(i => names.has(i.service)).length,\n      urgent_tickets: openUrgent.filter(t => names.has(t.service)).length,\n      unhealthy_services: rows.filter(r => r.health === \"degraded\" || r.health === \"down\").length,\n    };\n  })\n  .sort((a, b) => b.open_incidents - a.open_incidents || a.team.localeCompare(b.team));",
+    "expected": [
+      {
+        "team": "payments",
+        "open_incidents": 14,
+        "urgent_tickets": 2,
+        "unhealthy_services": 2
+      },
+      {
+        "team": "platform",
+        "open_incidents": 10,
+        "urgent_tickets": 5,
+        "unhealthy_services": 2
+      },
+      {
+        "team": "core-api",
+        "open_incidents": 6,
+        "urgent_tickets": 4,
+        "unhealthy_services": 1
+      },
+      {
+        "team": "frontend",
+        "open_incidents": 5,
+        "urgent_tickets": 5,
+        "unhealthy_services": 1
+      },
+      {
+        "team": "data",
+        "open_incidents": 2,
+        "urgent_tickets": 6,
+        "unhealthy_services": 1
+      }
+    ]
+  }
+]
