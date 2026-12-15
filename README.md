@@ -6,10 +6,52 @@ The agent runs one Nushell pipeline, and `nucage` returns only the final JSON.
 
 ## Benchmarks
 
-Run `./target/release/nucage bench` to measure tokens (`cl100k_base`), speed, and RSS against Node.js `v22.14.0`.
-Both `nucage` and JS Code Mode (`node:vm`) use the same tool index and a 10-second sandbox.
+### Real-world live LLM benchmark (60 tools, 5 services)
+
+Run `./target/release/nucage agent-bench --suite real` to test real OpenCode sessions (`opencode-go/deepseek-v4.1-flash`) on 60 MCP tools across 5 namespaces (`github`, `linear`, `ci`, `incidents`, `cloud`), 686 KB of noisy enterprise JSON, and 8 cross-service tasks.
+Above 30 tools, both `nucage` and OpenCode JS must search for tools before running code.
+
+| Mode | Pass | Prompt tok | Turns | Calls | Errs | Savings |
+|---|---:|---:|---:|---:|---:|---|
+| Direct MCP | 8/8 | 374,089 | 19 | 38 | 0 | — |
+| OpenCode JS Code Mode | 8/8 | 308,756 | 33 | 25 | 2 | 17.5% vs Direct |
+| **`nucage` (Nu)** | **8/8** | **75,855** | **32** | **29** | **4** | **79.7% vs Direct, 75.4% vs JS** |
+
+```mermaid
+xychart-beta
+    title "60-tool live LLM prompt tokens (thousands)"
+    x-axis ["Direct MCP", "OpenCode JS", "nucage (Nu)"]
+    y-axis "Prompt tokens (k)" 0 --> 400
+    bar [374.1, 308.8, 75.9]
+```
+
+| Task | Direct tok | OpenCode JS tok | `nucage` tok | Nu vs Direct |
+|---|---:|---:|---:|---:|
+| `flaky_ci_prs` | 46,955 | 40,661 | **7,072** | -84.9% |
+| `incident_hotspots` | 75,494 | 42,664 | **14,762** | -80.4% |
+| `platform_urgent_tickets` | 32,715 | 49,139 | **9,703** | -70.3% |
+| `deploy_regressions` | 27,358 | 18,633 | **6,733** | -75.4% |
+| `heavy_contributors` | 30,103 | 39,579 | **10,800** | -64.1% |
+| `slow_ci_workflows` | 32,355 | 48,453 | **6,282** | -80.6% |
+| `stale_security_issues` | 19,510 | 10,669 | **8,913** | -54.3% |
+| `team_ops_summary` | 109,599 | 58,958 | **11,590** | **-89.4%** |
+
+```mermaid
+xychart-beta
+    title "Per-task prompt tokens - Direct MCP (bar) vs nucage (line)"
+    x-axis ["flaky_ci", "incidents", "urgent_tix", "deploys", "heavy_dev", "slow_ci", "stale_sec", "team_ops"]
+    y-axis "Prompt tokens (k)" 0 --> 120
+    bar [47.0, 75.5, 32.7, 27.4, 30.1, 32.4, 19.5, 109.6]
+    line [7.1, 14.8, 9.7, 6.7, 10.8, 6.3, 8.9, 11.6]
+```
+
+On the hardest 3-service join (`team_ops_summary`), `nucage` drops prompt tokens from 109,599 to 11,590 (-89.4%).
+On the 10-tool live LLM suite (`agent-bench`), `nucage` passes 6/6 with 0 errors in 31,572 prompt tokens (20.6% less vs Direct 39,765; 31.7% less vs OpenCode JS 46,231).
 
 ### 6-task GitHub API benchmark
+
+Run `./target/release/nucage bench` to measure tokens (`cl100k_base`), speed, and RSS against Node.js `v22.14.0`.
+Both `nucage` and JS Code Mode (`node:vm`) use the same tool index and a 10-second sandbox.
 
 | Metric | Direct MCP | `nucage` (Nu) | JS (`node:vm`) | Nu vs others |
 |---|---:|---:|---:|---|
@@ -33,6 +75,15 @@ Above 30 tools, `nucage` replaces inline signatures with short namespace summari
 | 50 (5) | 4,591 | 405 | 354 | 91.2% |
 | 100 (10) | 9,228 | 597 | 551 | **93.5%** |
 | 250 (25) | 23,298 | 1,185 | 1,155 | **94.9%** |
+
+```mermaid
+xychart-beta
+    title "Turn-0 schema tokens - Direct MCP (bar) vs nucage (line)"
+    x-axis ["10 tools", "50 tools", "100 tools", "250 tools"]
+    y-axis "Schema tokens" 0 --> 25000
+    bar [903, 4591, 9228, 23298]
+    line [479, 405, 597, 1185]
+```
 
 | Payload (rows) | Direct tok | `nucage` tok | JS tok | Nu savings | Nu p50 | JS p50 (in-V8) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -75,9 +126,11 @@ Start the MCP server over stdio:
 Run the benchmark suite:
 
 ```bash
-./target/release/nucage bench              # Runs 6-task and scale benchmarks
-./target/release/nucage bench --scale      # Runs only the scale benchmark
-./target/release/nucage bench --no-scale   # Runs only the 6-task benchmark
+./target/release/nucage bench                      # Runs 6-task and scale benchmarks
+./target/release/nucage bench --scale              # Runs only the scale benchmark
+./target/release/nucage bench --no-scale           # Runs only the 6-task benchmark
+./target/release/nucage agent-bench                # Runs 10-tool live LLM benchmark
+./target/release/nucage agent-bench --suite real   # Runs 60-tool live LLM benchmark
 ```
 
 ## Upstream MCP servers
@@ -123,18 +176,3 @@ Set `NUCAGE_UPSTREAM_TIMEOUT_SECS` to change the upstream timeout.
 - **Hard timeout**: Nushell `Signals` stop any script after 10 seconds with zero leftover CPU use.
 - **Output cap**: `nucage` truncates output past 32 KiB on UTF-8 boundaries and returns valid JSON.
 - **Clean state**: Every call runs on a fresh `Stack` and returns structured `miette` error diagnostics.
-
-## Repo map
-
-```text
-src/sandbox.rs     Embedded Nushell engine, allowlist, AST checks, Signals timeout, miette errors
-src/value.rs       JSON and Nushell value conversion
-src/data.rs        Tool catalog, search ranking, compact tool index, Nu and JS meta-tool schemas
-src/mcp.rs         stdio MCP server (--mode nu and --mode direct)
-src/upstream.rs    Upstream MCP client bridge (stdio, Streamable HTTP, call timeouts)
-src/bench.rs       6-task and scale benchmark harness
-src/agent_bench.rs OpenCode end-to-end LLM benchmark
-src/main.rs        CLI commands and logging setup
-bench/             Mock GitHub data, tasks, Node.js node:vm runner, saved results
-examples/          Sample upstream MCP server config
-```
