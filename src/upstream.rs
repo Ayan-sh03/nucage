@@ -10,10 +10,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::Child;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, RwLock};
@@ -22,6 +27,9 @@ type Client = RunningService<RoleClient, ()>;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default maximum response size (16 MiB) for upstream MCP HTTP and stdio messages.
+pub const MAX_UPSTREAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 4096;
 
 #[derive(Debug, Deserialize)]
 pub struct UpstreamConfig {
@@ -51,12 +59,13 @@ pub struct Upstreams {
     routes: HashMap<String, Route>,
     catalog: Catalog,
     call_timeout: Duration,
+    max_bytes: usize,
 }
 
 struct UpstreamServer {
     name: String,
     client: Client,
-    _child: Option<Child>,
+    child: Option<Child>,
 }
 
 struct Route {
@@ -66,6 +75,10 @@ struct Route {
 
 impl Upstreams {
     pub fn connect(path: &Path) -> Result<Self> {
+        Self::connect_with_timeout(path, configured_call_timeout())
+    }
+
+    pub fn connect_with_timeout(path: &Path, call_timeout: Duration) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading upstream config {}", path.display()))?;
         let config: UpstreamConfig = serde_json::from_str(&text)
@@ -74,7 +87,8 @@ impl Upstreams {
             anyhow::bail!("upstream config has no servers");
         }
 
-        let call_timeout = configured_call_timeout();
+        let max_bytes = configured_max_upstream_bytes();
+        let connect_timeout = configured_connect_timeout();
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -87,31 +101,45 @@ impl Upstreams {
 
         for (name, server_config) in config.servers {
             eprintln!("[nucage] connecting upstream `{name}`");
-            let (client, child) = runtime
+            let (client, mut child) = runtime
                 .block_on(async {
-                    tokio::time::timeout(CONNECT_TIMEOUT, connect_one(&name, &server_config))
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "connecting upstream `{name}` timed out after {}s",
-                                CONNECT_TIMEOUT.as_secs()
-                            )
-                        })?
+                    tokio::time::timeout(
+                        connect_timeout,
+                        connect_one(&name, &server_config, call_timeout, max_bytes),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "connecting upstream `{name}` timed out after {}",
+                            format_duration(connect_timeout)
+                        )
+                    })?
                 })
                 .with_context(|| format!("connecting upstream `{name}`"))?;
-            let listed = runtime
-                .block_on(async {
-                    tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "listing tools from `{name}` timed out after {}s",
-                                CONNECT_TIMEOUT.as_secs()
-                            )
-                        })?
-                        .map_err(anyhow::Error::from)
-                })
-                .with_context(|| format!("listing tools from `{name}`"))?;
+
+            let listed_res = runtime.block_on(async {
+                tokio::time::timeout(connect_timeout, client.list_all_tools())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "listing tools from `{name}` timed out after {}",
+                            format_duration(connect_timeout)
+                        )
+                    })?
+                    .map_err(anyhow::Error::from)
+            });
+
+            let listed = match listed_res {
+                Ok(listed) => listed,
+                Err(err) => {
+                    if let Some(ch) = child.as_mut() {
+                        runtime.block_on(kill_and_reap(ch));
+                    }
+                    drop(client);
+                    return Err(err).with_context(|| format!("listing tools from `{name}`"));
+                }
+            };
+
             let listed_count = listed.len();
             let server_index = servers.len();
             for tool in listed {
@@ -130,7 +158,7 @@ impl Upstreams {
             servers.push(UpstreamServer {
                 name,
                 client,
-                _child: child,
+                child,
             });
         }
 
@@ -140,6 +168,7 @@ impl Upstreams {
             routes,
             catalog: Catalog { tools },
             call_timeout,
+            max_bytes,
         })
     }
 
@@ -148,6 +177,13 @@ impl Upstreams {
     }
 
     pub fn call(&self, op: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        self.call_owned(op, args.clone())
+    }
+
+    /// Execute an upstream tool call taking owned arguments and returning an owned
+    /// `serde_json::Value`. Safe under arbitrary concurrent `par-each` fan-out and
+    /// safe even if invoked from within another Tokio runtime thread.
+    pub fn call_owned(&self, op: &str, args: Map<String, Value>) -> Result<Value, String> {
         let route = self
             .routes
             .get(op)
@@ -156,27 +192,69 @@ impl Upstreams {
             .servers
             .get(route.server)
             .ok_or_else(|| format!("missing upstream server for `{op}`"))?;
-        let params = CallToolRequestParams::new(route.tool.clone()).with_arguments(args.clone());
-        let timeout = self.call_timeout;
-        let result = self
+        let runtime = self
             .runtime
             .as_ref()
-            .ok_or_else(|| "upstream runtime is shut down".to_string())?
-            .block_on(async { tokio::time::timeout(timeout, server.client.call_tool(params)).await })
-            .map_err(|_| {
-                format!(
-                    "upstream `{}` tool `{}` timed out after {}s",
+            .ok_or_else(|| "upstream runtime is shut down".to_string())?;
+
+        let params = CallToolRequestParams::new(route.tool.clone()).with_arguments(args);
+        let peer = server.client.peer().clone();
+        let server_name = server.name.clone();
+        let tool_name = route.tool.clone();
+        let timeout = self.call_timeout;
+        let max_bytes = self.max_bytes;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = runtime.spawn(async move {
+            let outcome = match tokio::time::timeout(timeout, peer.call_tool(params)).await {
+                Ok(Ok(result)) => mcp_result_to_json(result, max_bytes),
+                Ok(Err(e)) => Err(format!(
+                    "upstream `{server_name}` tool `{tool_name}` failed: {e}"
+                )),
+                Err(_) => Err(format!(
+                    "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                    format_duration(timeout)
+                )),
+            };
+            let _ = tx.send(outcome);
+        });
+
+        let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
+        match rx.recv_timeout(outer_timeout) {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                handle.abort();
+                Err(format!(
+                    "upstream `{}` tool `{}` timed out after {}",
                     server.name,
                     route.tool,
-                    timeout.as_secs()
-                )
-            })?
-            .map_err(|e| format!("upstream `{}` call failed: {e}", server.name))?;
-        mcp_result_to_json(result)
+                    format_duration(timeout)
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+                "upstream `{}` tool `{}` task terminated unexpectedly",
+                server.name, route.tool
+            )),
+        }
     }
 }
 
+pub fn configured_max_upstream_bytes() -> usize {
+    std::env::var("NUCAGE_MAX_UPSTREAM_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_UPSTREAM_BYTES)
+}
+
 fn configured_call_timeout() -> Duration {
+    if let Some(ms) = std::env::var("NUCAGE_UPSTREAM_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
     std::env::var("NUCAGE_UPSTREAM_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -185,29 +263,129 @@ fn configured_call_timeout() -> Duration {
         .unwrap_or(DEFAULT_CALL_TIMEOUT)
 }
 
+fn configured_connect_timeout() -> Duration {
+    if let Some(ms) = std::env::var("NUCAGE_UPSTREAM_CONNECT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    CONNECT_TIMEOUT
+}
+
+fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms >= 1000 && ms % 1000 == 0 {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+async fn kill_and_reap(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
 impl Drop for Upstreams {
     fn drop(&mut self) {
-        // Initiate child shutdown synchronously; the OS reaps it when the
-        // transport task notices EOF or when the child handle is dropped.
         for server in &mut self.servers {
-            if let Some(child) = &mut server._child {
+            if let Some(child) = &mut server.child {
                 let _ = child.start_kill();
             }
         }
         let runtime = self.runtime.take();
-        let servers = std::mem::take(&mut self.servers);
-        if runtime.is_some() || !servers.is_empty() {
-            // A tokio Runtime cannot be dropped inside an async context. The
-            // MCP server owns this value, so hand teardown to a plain thread.
-            std::thread::spawn(move || {
+        let mut servers = std::mem::take(&mut self.servers);
+        if runtime.is_none() && servers.is_empty() {
+            return;
+        }
+
+        let teardown = move || {
+            if let Some(rt) = runtime {
+                rt.block_on(async {
+                    for server in &mut servers {
+                        if let Some(child) = server.child.as_mut() {
+                            kill_and_reap(child).await;
+                        }
+                    }
+                });
                 drop(servers);
-                drop(runtime);
-            });
+                rt.shutdown_timeout(Duration::from_millis(500));
+            } else {
+                drop(servers);
+            }
+        };
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Cannot drop a Tokio Runtime inside another Tokio runtime thread.
+            std::thread::spawn(teardown);
+        } else {
+            // Reap child processes synchronously so zero zombies/orphans survive drop.
+            teardown();
         }
     }
 }
 
-async fn connect_one(name: &str, config: &ServerConfig) -> Result<(Client, Option<Child>)> {
+/// `AsyncRead` wrapper for stdio upstream stdout that enforces a strict per-line
+/// (per JSON-RPC message) byte cap, preventing unbounded line-buffer OOMs from
+/// malicious or malfunctioning child processes.
+struct CappedLineReader<R> {
+    inner: R,
+    max_line_bytes: usize,
+    current_line_bytes: usize,
+}
+
+impl<R> CappedLineReader<R> {
+    fn new(inner: R, max_line_bytes: usize) -> Self {
+        Self {
+            inner,
+            max_line_bytes,
+            current_line_bytes: 0,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for CappedLineReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                let newly_read = &buf.filled()[before..];
+                for &byte in newly_read {
+                    if byte == b'\n' {
+                        this.current_line_bytes = 0;
+                    } else {
+                        this.current_line_bytes = this.current_line_bytes.saturating_add(1);
+                        if this.current_line_bytes > this.max_line_bytes {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "upstream stdio message exceeded max size ({} bytes)",
+                                    this.max_line_bytes
+                                ),
+                            )));
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+async fn connect_one(
+    name: &str,
+    config: &ServerConfig,
+    call_timeout: Duration,
+    max_bytes: usize,
+) -> Result<(Client, Option<Child>)> {
     let _ = name;
     match config {
         ServerConfig::Stdio { command, env, cwd } => {
@@ -232,14 +410,21 @@ async fn connect_one(name: &str, config: &ServerConfig) -> Result<(Client, Optio
                 .take()
                 .context("upstream child has no stdout")?;
             let stdin = child.stdin.take().context("upstream child has no stdin")?;
-            let client = ().serve((stdout, stdin)).await?;
-            Ok((client, Some(child)))
+            let capped_stdout = CappedLineReader::new(stdout, max_bytes);
+            match ().serve((capped_stdout, stdin)).await {
+                Ok(client) => Ok((client, Some(child))),
+                Err(err) => {
+                    kill_and_reap(&mut child).await;
+                    Err(err.into())
+                }
+            }
         }
         ServerConfig::Http { url, headers } => {
             if url.trim().is_empty() {
                 anyhow::bail!("http upstream url is empty");
             }
-            let transport = StreamableHttpTransport::new(url.clone(), headers.clone())?;
+            let transport =
+                StreamableHttpTransport::new(url.clone(), headers.clone(), call_timeout, max_bytes)?;
             let client = ().serve(transport).await?;
             Ok((client, None))
         }
@@ -258,19 +443,28 @@ impl fmt::Display for HttpTransportError {
 impl std::error::Error for HttpTransportError {}
 
 /// Streamable HTTP MCP client transport (POST JSON-RPC -> JSON or SSE response,
-/// with `Mcp-Session-Id` tracking, custom headers, and `DELETE` on close).
+/// with `Mcp-Session-Id` tracking, custom headers, bounded streaming reads,
+/// concurrent post-handshake fan-out, and `DELETE` on close).
 struct StreamableHttpTransport {
     client: reqwest::Client,
     url: String,
     headers: Arc<BTreeMap<String, String>>,
     session_id: Arc<RwLock<Option<String>>>,
     protocol_version: Arc<RwLock<Option<String>>>,
+    initialized: Arc<AtomicBool>,
+    request_timeout: Duration,
+    max_bytes: usize,
     tx: Option<mpsc::UnboundedSender<RxJsonRpcMessage<RoleClient>>>,
     rx: mpsc::UnboundedReceiver<RxJsonRpcMessage<RoleClient>>,
 }
 
 impl StreamableHttpTransport {
-    fn new(url: String, headers: BTreeMap<String, String>) -> Result<Self> {
+    fn new(
+        url: String,
+        headers: BTreeMap<String, String>,
+        request_timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -282,10 +476,194 @@ impl StreamableHttpTransport {
             headers: Arc::new(headers),
             session_id: Arc::new(RwLock::new(None)),
             protocol_version: Arc::new(RwLock::new(None)),
+            initialized: Arc::new(AtomicBool::new(false)),
+            request_timeout,
+            max_bytes,
             tx: Some(tx),
             rx,
         })
     }
+}
+
+/// Read an HTTP response body in chunks up to `max_bytes`, aborting immediately on overflow.
+async fn read_response_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+    url: &str,
+) -> Result<Vec<u8>, HttpTransportError> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(HttpTransportError(format!(
+                "HTTP response from {url} declared Content-Length {content_len} exceeding max size ({max_bytes} bytes)"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| HttpTransportError(format!("reading HTTP response body from {url}: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(HttpTransportError(format!(
+                "HTTP response from {url} exceeded max size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Read at most `limit` bytes of an HTTP error body for diagnostics without risking OOM.
+async fn read_error_snippet(resp: &mut reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < limit {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = limit - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).chars().take(512).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_post(
+    client: reqwest::Client,
+    url: String,
+    headers: Arc<BTreeMap<String, String>>,
+    session_id: Arc<RwLock<Option<String>>>,
+    protocol_version: Arc<RwLock<Option<String>>>,
+    initialized: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<RxJsonRpcMessage<RoleClient>>,
+    body: Vec<u8>,
+    expect_response: bool,
+    max_bytes: usize,
+) -> Result<(), HttpTransportError> {
+    let mut req = client
+        .post(&url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json");
+    for (k, v) in headers.iter() {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(sid) = session_id.read().await.as_ref() {
+        req = req.header("Mcp-Session-Id", sid.as_str());
+    }
+    if let Some(ver) = protocol_version.read().await.as_ref() {
+        req = req.header("MCP-Protocol-Version", ver.as_str());
+    }
+
+    let mut resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| HttpTransportError(format!("HTTP POST to {url} failed: {e}")))?;
+
+    let status = resp.status();
+    if let Some(sid) = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        *session_id.write().await = Some(sid.to_string());
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !status.is_success() {
+        let snippet = read_error_snippet(&mut resp, MAX_HTTP_ERROR_BODY_BYTES).await;
+        return Err(HttpTransportError(format!(
+            "HTTP {status} from {url}: {snippet}"
+        )));
+    }
+
+    if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
+        if expect_response {
+            return Err(HttpTransportError(format!(
+                "HTTP {status} empty response from {url} for JSON-RPC request"
+            )));
+        }
+        return Ok(());
+    }
+
+    let raw_bytes = read_response_bounded(&mut resp, max_bytes, &url).await?;
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|e| HttpTransportError(format!("invalid UTF-8 in HTTP response from {url}: {e}")))?;
+    if text.trim().is_empty() {
+        if expect_response {
+            return Err(HttpTransportError(format!(
+                "empty HTTP response body from {url} for JSON-RPC request"
+            )));
+        }
+        return Ok(());
+    }
+
+    let payloads = if content_type.contains("text/event-stream") {
+        parse_sse_data_events(&text)
+    } else {
+        vec![text]
+    };
+
+    let mut delivered = 0usize;
+    for payload in payloads {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let raw: Value = serde_json::from_str(trimmed).map_err(|e| {
+            HttpTransportError(format!("invalid JSON-RPC response from {url}: {e}"))
+        })?;
+        if let Some(ver) = raw
+            .get("result")
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str)
+        {
+            *protocol_version.write().await = Some(ver.to_string());
+            initialized.store(true, Ordering::Release);
+        }
+        if let Value::Array(batch) = raw {
+            for entry in batch {
+                let msg: RxJsonRpcMessage<RoleClient> =
+                    serde_json::from_value(entry).map_err(|e| {
+                        HttpTransportError(format!("decoding JSON-RPC batch entry: {e}"))
+                    })?;
+                tx.send(msg).map_err(|_| {
+                    HttpTransportError("HTTP transport receiver dropped".to_string())
+                })?;
+                delivered += 1;
+            }
+        } else {
+            let msg: RxJsonRpcMessage<RoleClient> = serde_json::from_value(raw).map_err(|e| {
+                HttpTransportError(format!("decoding JSON-RPC message: {e}"))
+            })?;
+            tx.send(msg).map_err(|_| {
+                HttpTransportError("HTTP transport receiver dropped".to_string())
+            })?;
+            delivered += 1;
+        }
+    }
+
+    if expect_response && delivered == 0 {
+        return Err(HttpTransportError(format!(
+            "HTTP response from {url} contained no JSON-RPC payloads"
+        )));
+    }
+
+    Ok(())
 }
 
 impl Transport<RoleClient> for StreamableHttpTransport {
@@ -300,115 +678,95 @@ impl Transport<RoleClient> for StreamableHttpTransport {
         let headers = self.headers.clone();
         let session_id = self.session_id.clone();
         let protocol_version = self.protocol_version.clone();
+        let initialized = self.initialized.clone();
+        let request_timeout = self.request_timeout;
+        let max_bytes = self.max_bytes;
         let tx = self.tx.clone();
 
         async move {
-            let body = serde_json::to_vec(&item)
-                .map_err(|e| HttpTransportError(format!("serializing JSON-RPC message: {e}")))?;
-
-            let mut req = client
-                .post(&url)
-                .header("Accept", "application/json, text/event-stream")
-                .header("Content-Type", "application/json");
-            for (k, v) in headers.iter() {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Some(sid) = session_id.read().await.as_ref() {
-                req = req.header("Mcp-Session-Id", sid.as_str());
-            }
-            if let Some(ver) = protocol_version.read().await.as_ref() {
-                req = req.header("MCP-Protocol-Version", ver.as_str());
-            }
-
-            let resp = req
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| HttpTransportError(format!("HTTP POST to {url} failed: {e}")))?;
-
-            let status = resp.status();
-            if let Some(sid) = resp
-                .headers()
-                .get("mcp-session-id")
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.is_empty())
-            {
-                *session_id.write().await = Some(sid.to_string());
-            }
-
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-
-            if !status.is_success() {
-                let err_body = resp.text().await.unwrap_or_default();
-                let snippet: String = err_body.chars().take(512).collect();
-                return Err(HttpTransportError(format!(
-                    "HTTP {status} from {url}: {snippet}"
-                )));
-            }
-
-            if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT
-            {
-                return Ok(());
-            }
-
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| HttpTransportError(format!("reading HTTP response body: {e}")))?;
-            if text.trim().is_empty() {
-                return Ok(());
-            }
-
             let Some(tx) = tx else {
                 return Err(HttpTransportError("HTTP transport is closed".to_string()));
             };
 
-            let payloads = if content_type.contains("text/event-stream") {
-                parse_sse_data_events(&text)
-            } else {
-                vec![text]
-            };
+            let item_json = serde_json::to_value(&item)
+                .map_err(|e| HttpTransportError(format!("serializing JSON-RPC message: {e}")))?;
+            let req_id = item_json.get("id").cloned();
+            let expect_response = req_id.is_some();
+            let body = serde_json::to_vec(&item_json)
+                .map_err(|e| HttpTransportError(format!("serializing JSON-RPC message: {e}")))?;
 
-            for payload in payloads {
-                let trimmed = payload.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let raw: Value = serde_json::from_str(trimmed).map_err(|e| {
-                    HttpTransportError(format!("invalid JSON-RPC response from {url}: {e}"))
+            // Keep initial handshake inline so connection/auth errors surface immediately,
+            // then dispatch post-handshake requests concurrently so `par-each` fan-outs
+            // never head-of-line block behind a single slow HTTP call.
+            if !initialized.load(Ordering::Acquire) {
+                return tokio::time::timeout(
+                    request_timeout,
+                    execute_http_post(
+                        client,
+                        url.clone(),
+                        headers,
+                        session_id,
+                        protocol_version,
+                        initialized,
+                        tx,
+                        body,
+                        expect_response,
+                        max_bytes,
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    HttpTransportError(format!(
+                        "HTTP request to {url} timed out after {}",
+                        format_duration(request_timeout)
+                    ))
                 })?;
-                if let Some(ver) = raw
-                    .get("result")
-                    .and_then(|r| r.get("protocolVersion"))
-                    .and_then(Value::as_str)
-                {
-                    *protocol_version.write().await = Some(ver.to_string());
-                }
-                if let Some(batch) = raw.as_array() {
-                    for entry in batch {
-                        let msg: RxJsonRpcMessage<RoleClient> =
-                            serde_json::from_value(entry.clone()).map_err(|e| {
-                                HttpTransportError(format!("decoding JSON-RPC batch entry: {e}"))
-                            })?;
-                        tx.send(msg).map_err(|_| {
-                            HttpTransportError("HTTP transport receiver dropped".to_string())
-                        })?;
-                    }
-                } else {
-                    let msg: RxJsonRpcMessage<RoleClient> =
-                        serde_json::from_value(raw).map_err(|e| {
-                            HttpTransportError(format!("decoding JSON-RPC message: {e}"))
-                        })?;
-                    tx.send(msg).map_err(|_| {
-                        HttpTransportError("HTTP transport receiver dropped".to_string())
-                    })?;
-                }
             }
+
+            let tx_err = tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::time::timeout(
+                    request_timeout,
+                    execute_http_post(
+                        client,
+                        url.clone(),
+                        headers,
+                        session_id,
+                        protocol_version,
+                        initialized,
+                        tx,
+                        body,
+                        expect_response,
+                        max_bytes,
+                    ),
+                )
+                .await;
+
+                let err_msg = match res {
+                    Ok(Ok(())) => return,
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => format!(
+                        "HTTP request to {url} timed out after {}",
+                        format_duration(request_timeout)
+                    ),
+                };
+
+                if let Some(id) = req_id {
+                    let synthetic = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": err_msg,
+                        }
+                    });
+                    if let Ok(msg) =
+                        serde_json::from_value::<RxJsonRpcMessage<RoleClient>>(synthetic)
+                    {
+                        let _ = tx_err.send(msg);
+                    }
+                }
+            });
 
             Ok(())
         }
@@ -614,16 +972,50 @@ fn sanitize(value: &str) -> String {
     out
 }
 
-fn mcp_result_to_json(result: CallToolResult) -> Result<Value, String> {
-    let text = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+fn mcp_result_to_json(result: CallToolResult, max_bytes: usize) -> Result<Value, String> {
+    let mut total_text_bytes = 0usize;
+    let mut text_blocks = 0usize;
+    for block in &result.content {
+        if let ContentBlock::Text(t) = block {
+            total_text_bytes = total_text_bytes.saturating_add(t.text.len());
+            if text_blocks > 0 {
+                total_text_bytes = total_text_bytes.saturating_add(1);
+            }
+            text_blocks += 1;
+            if total_text_bytes > max_bytes {
+                return Err(format!(
+                    "upstream tool response exceeded max size ({max_bytes} bytes)"
+                ));
+            }
+        }
+    }
+
+    let text = if text_blocks == 0 {
+        String::new()
+    } else if text_blocks == 1 {
+        // Move the single text block without an extra allocation/clone.
+        result
+            .content
+            .into_iter()
+            .find_map(|block| match block {
+                ContentBlock::Text(t) => Some(t.text),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        let mut joined = String::with_capacity(total_text_bytes);
+        let mut first = true;
+        for block in result.content {
+            if let ContentBlock::Text(t) = block {
+                if !first {
+                    joined.push('\n');
+                }
+                first = false;
+                joined.push_str(&t.text);
+            }
+        }
+        joined
+    };
 
     if result.is_error == Some(true) {
         return Err(if text.is_empty() {
