@@ -1,0 +1,1106 @@
+{
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "suite": "real",
+  "generated_at": "unix:1797310928",
+  "totals": {
+    "tasks": 8,
+    "direct_prompt_tokens": 374089,
+    "opencode_prompt_tokens": 308756,
+    "nucage_prompt_tokens": 75855,
+    "direct_output_tokens": 3145,
+    "opencode_output_tokens": 3826,
+    "nucage_output_tokens": 4040,
+    "direct_turns": 19,
+    "opencode_turns": 33,
+    "nucage_turns": 32,
+    "direct_tool_calls": 38,
+    "opencode_tool_calls": 25,
+    "nucage_tool_calls": 29,
+    "direct_tool_errors": 0,
+    "opencode_tool_errors": 2,
+    "nucage_tool_errors": 4,
+    "direct_passed": 8,
+    "opencode_passed": 8,
+    "nucage_passed": 8,
+    "direct_cost": 0.0,
+    "opencode_cost": 0.0,
+    "nucage_cost": 0.0,
+    "opencode_savings_pct": 17.46456057248409,
+    "nucage_savings_pct": 79.72273977582874
+  },
+  "tasks": [
+    {
+      "id": "flaky_ci_prs",
+      "prompt": "In repository acme/api, find open non-draft pull requests (state == \"open\", draft == false) whose latest CI run (matching commit_sha == pr.head_sha with the most recent created_at) has status == \"failure\". Return the top 5 sorted by PR updated_at descending, with fields: number, title, author, failed_job.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 22251,
+        "cache_read_tokens": 24704,
+        "prompt_tokens": 46955,
+        "output_tokens": 1343,
+        "reasoning_tokens": 563,
+        "final_context_tokens": 22106,
+        "turns": 3,
+        "tool_calls": 19,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 24025,
+        "answer": [
+          {
+            "number": 1027,
+            "title": "Compress audit log payloads with zstd",
+            "author": "ivan",
+            "failed_job": "unit-tests"
+          },
+          {
+            "number": 1024,
+            "title": "Harden JWT signature verification against alg=none",
+            "author": "heidi",
+            "failed_job": "migrations-check"
+          },
+          {
+            "number": 1019,
+            "title": "Fix memory leak in connection pool health probe",
+            "author": "sam",
+            "failed_job": "security-audit"
+          },
+          {
+            "number": 1017,
+            "title": "Add idempotency key validation to checkout API",
+            "author": "erin",
+            "failed_job": "docker-build"
+          },
+          {
+            "number": 1014,
+            "title": "Add adaptive concurrency limiter for ingress gateway",
+            "author": "ivan",
+            "failed_job": "clippy-lint"
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 16853,
+        "cache_read_tokens": 23808,
+        "prompt_tokens": 40661,
+        "output_tokens": 553,
+        "reasoning_tokens": 317,
+        "final_context_tokens": 16752,
+        "turns": 4,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 15763,
+        "answer": [
+          {
+            "number": 1027,
+            "title": "Compress audit log payloads with zstd",
+            "author": "ivan",
+            "failed_job": "unit-tests"
+          },
+          {
+            "number": 1024,
+            "title": "Harden JWT signature verification against alg=none",
+            "author": "heidi",
+            "failed_job": "migrations-check"
+          },
+          {
+            "number": 1019,
+            "title": "Fix memory leak in connection pool health probe",
+            "author": "sam",
+            "failed_job": "security-audit"
+          },
+          {
+            "number": 1017,
+            "title": "Add idempotency key validation to checkout API",
+            "author": "erin",
+            "failed_job": "docker-build"
+          },
+          {
+            "number": 1014,
+            "title": "Add adaptive concurrency limiter for ingress gateway",
+            "author": "ivan",
+            "failed_job": "clippy-lint"
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2976,
+        "cache_read_tokens": 4096,
+        "prompt_tokens": 7072,
+        "output_tokens": 460,
+        "reasoning_tokens": 187,
+        "final_context_tokens": 2918,
+        "turns": 3,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 12513,
+        "answer": [
+          {
+            "number": 1027,
+            "title": "Compress audit log payloads with zstd",
+            "author": "ivan",
+            "failed_job": "unit-tests"
+          },
+          {
+            "number": 1024,
+            "title": "Harden JWT signature verification against alg=none",
+            "author": "heidi",
+            "failed_job": "migrations-check"
+          },
+          {
+            "number": 1019,
+            "title": "Fix memory leak in connection pool health probe",
+            "author": "sam",
+            "failed_job": "security-audit"
+          },
+          {
+            "number": 1017,
+            "title": "Add idempotency key validation to checkout API",
+            "author": "erin",
+            "failed_job": "docker-build"
+          },
+          {
+            "number": 1014,
+            "title": "Add adaptive concurrency limiter for ingress gateway",
+            "author": "ivan",
+            "failed_job": "clippy-lint"
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "incident_hotspots",
+      "prompt": "Across all incidents (any status), filter to severity \"P1\" or \"P2\", group by service, and compute count and avg_duration_min (average duration_min rounded to 1 decimal place). Return the top 3 services sorted by count descending, tie-breaking by service ascending.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 42598,
+        "cache_read_tokens": 32896,
+        "prompt_tokens": 75494,
+        "output_tokens": 222,
+        "reasoning_tokens": 2078,
+        "final_context_tokens": 42488,
+        "turns": 3,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 31282,
+        "answer": [
+          {
+            "service": "checkout-svc",
+            "count": 17,
+            "avg_duration_min": 101.8
+          },
+          {
+            "service": "event-ingest",
+            "count": 11,
+            "avg_duration_min": 106.6
+          },
+          {
+            "service": "edge-proxy",
+            "count": 8,
+            "avg_duration_min": 144.4
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 19880,
+        "cache_read_tokens": 22784,
+        "prompt_tokens": 42664,
+        "output_tokens": 443,
+        "reasoning_tokens": 290,
+        "final_context_tokens": 19747,
+        "turns": 4,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 12762,
+        "answer": [
+          {
+            "service": "checkout-svc",
+            "count": 17,
+            "avg_duration_min": 101.8
+          },
+          {
+            "service": "event-ingest",
+            "count": 11,
+            "avg_duration_min": 106.6
+          },
+          {
+            "service": "edge-proxy",
+            "count": 8,
+            "avg_duration_min": 144.4
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3626,
+        "cache_read_tokens": 11136,
+        "prompt_tokens": 14762,
+        "output_tokens": 661,
+        "reasoning_tokens": 474,
+        "final_context_tokens": 3264,
+        "turns": 6,
+        "tool_calls": 5,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 25021,
+        "answer": [
+          {
+            "service": "checkout-svc",
+            "count": 17,
+            "avg_duration_min": 101.8
+          },
+          {
+            "service": "event-ingest",
+            "count": 11,
+            "avg_duration_min": 106.6
+          },
+          {
+            "service": "edge-proxy",
+            "count": 8,
+            "avg_duration_min": 144.4
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "platform_urgent_tickets",
+      "prompt": "Find Linear tickets with status in [\"open\", \"in_progress\"] and priority in [\"urgent\", \"high\"] whose service is owned by team \"platform\" in cloud services (match by cloud service ownership, not ticket.team). Group by assignee and return [{assignee, count}] sorted by count descending then assignee ascending.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 25163,
+        "cache_read_tokens": 7552,
+        "prompt_tokens": 32715,
+        "output_tokens": 201,
+        "reasoning_tokens": 545,
+        "final_context_tokens": 25095,
+        "turns": 2,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 13512,
+        "answer": [
+          {
+            "assignee": "bob",
+            "count": 3
+          },
+          {
+            "assignee": "alice",
+            "count": 2
+          },
+          {
+            "assignee": "carol",
+            "count": 1
+          },
+          {
+            "assignee": "dave",
+            "count": 1
+          },
+          {
+            "assignee": "maya",
+            "count": 1
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 20083,
+        "cache_read_tokens": 29056,
+        "prompt_tokens": 49139,
+        "output_tokens": 511,
+        "reasoning_tokens": 328,
+        "final_context_tokens": 19787,
+        "turns": 6,
+        "tool_calls": 5,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 23520,
+        "answer": [
+          {
+            "assignee": "bob",
+            "count": 3
+          },
+          {
+            "assignee": "alice",
+            "count": 2
+          },
+          {
+            "assignee": "carol",
+            "count": 1
+          },
+          {
+            "assignee": "dave",
+            "count": 1
+          },
+          {
+            "assignee": "maya",
+            "count": 1
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3175,
+        "cache_read_tokens": 6528,
+        "prompt_tokens": 9703,
+        "output_tokens": 447,
+        "reasoning_tokens": 602,
+        "final_context_tokens": 2930,
+        "turns": 4,
+        "tool_calls": 4,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 19016,
+        "answer": [
+          {
+            "assignee": "bob",
+            "count": 3
+          },
+          {
+            "assignee": "alice",
+            "count": 2
+          },
+          {
+            "assignee": "carol",
+            "count": 1
+          },
+          {
+            "assignee": "dave",
+            "count": 1
+          },
+          {
+            "assignee": "maya",
+            "count": 1
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "deploy_regressions",
+      "prompt": "Find production deployments (env == \"prod\") that match a P1 incident (severity == \"P1\", any status) on the same service and the same UTC date (first 10 characters YYYY-MM-DD of deployed_at and started_at). Return [{service, version, deployer, incident_id}] sorted by incident_id ascending.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 19806,
+        "cache_read_tokens": 7552,
+        "prompt_tokens": 27358,
+        "output_tokens": 376,
+        "reasoning_tokens": 2324,
+        "final_context_tokens": 19731,
+        "turns": 2,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 28034,
+        "answer": [
+          {
+            "service": "auth-gateway",
+            "version": "v4.12.0",
+            "deployer": "alice",
+            "incident_id": "INC-1001"
+          },
+          {
+            "service": "checkout-svc",
+            "version": "v2.19.3",
+            "deployer": "erin",
+            "incident_id": "INC-1002"
+          },
+          {
+            "service": "edge-proxy",
+            "version": "v3.8.1",
+            "deployer": "bob",
+            "incident_id": "INC-1003"
+          },
+          {
+            "service": "payout-worker",
+            "version": "v1.42.0",
+            "deployer": "frank",
+            "incident_id": "INC-1004"
+          },
+          {
+            "service": "search-index",
+            "version": "v5.4.2",
+            "deployer": "ivan",
+            "incident_id": "INC-1005"
+          },
+          {
+            "service": "event-ingest",
+            "version": "v2.31.0",
+            "deployer": "maya",
+            "incident_id": "INC-1006"
+          },
+          {
+            "service": "secret-vault",
+            "version": "v1.18.4",
+            "deployer": "carol",
+            "incident_id": "INC-1007"
+          },
+          {
+            "service": "ssr-renderer",
+            "version": "v6.2.0",
+            "deployer": "quinn",
+            "incident_id": "INC-1008"
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 14921,
+        "cache_read_tokens": 3712,
+        "prompt_tokens": 18633,
+        "output_tokens": 414,
+        "reasoning_tokens": 958,
+        "final_context_tokens": 14735,
+        "turns": 3,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 18016,
+        "answer": [
+          {
+            "service": "auth-gateway",
+            "version": "v4.12.0",
+            "deployer": "alice",
+            "incident_id": "INC-1001"
+          },
+          {
+            "service": "checkout-svc",
+            "version": "v2.19.3",
+            "deployer": "erin",
+            "incident_id": "INC-1002"
+          },
+          {
+            "service": "edge-proxy",
+            "version": "v3.8.1",
+            "deployer": "bob",
+            "incident_id": "INC-1003"
+          },
+          {
+            "service": "payout-worker",
+            "version": "v1.42.0",
+            "deployer": "frank",
+            "incident_id": "INC-1004"
+          },
+          {
+            "service": "search-index",
+            "version": "v5.4.2",
+            "deployer": "ivan",
+            "incident_id": "INC-1005"
+          },
+          {
+            "service": "event-ingest",
+            "version": "v2.31.0",
+            "deployer": "maya",
+            "incident_id": "INC-1006"
+          },
+          {
+            "service": "secret-vault",
+            "version": "v1.18.4",
+            "deployer": "carol",
+            "incident_id": "INC-1007"
+          },
+          {
+            "service": "ssr-renderer",
+            "version": "v6.2.0",
+            "deployer": "quinn",
+            "incident_id": "INC-1008"
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2765,
+        "cache_read_tokens": 3968,
+        "prompt_tokens": 6733,
+        "output_tokens": 526,
+        "reasoning_tokens": 12,
+        "final_context_tokens": 2760,
+        "turns": 3,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 11760,
+        "answer": [
+          {
+            "service": "auth-gateway",
+            "version": "v4.12.0",
+            "deployer": "alice",
+            "incident_id": "INC-1001"
+          },
+          {
+            "service": "checkout-svc",
+            "version": "v2.19.3",
+            "deployer": "erin",
+            "incident_id": "INC-1002"
+          },
+          {
+            "service": "edge-proxy",
+            "version": "v3.8.1",
+            "deployer": "bob",
+            "incident_id": "INC-1003"
+          },
+          {
+            "service": "payout-worker",
+            "version": "v1.42.0",
+            "deployer": "frank",
+            "incident_id": "INC-1004"
+          },
+          {
+            "service": "search-index",
+            "version": "v5.4.2",
+            "deployer": "ivan",
+            "incident_id": "INC-1005"
+          },
+          {
+            "service": "event-ingest",
+            "version": "v2.31.0",
+            "deployer": "maya",
+            "incident_id": "INC-1006"
+          },
+          {
+            "service": "secret-vault",
+            "version": "v1.18.4",
+            "deployer": "carol",
+            "incident_id": "INC-1007"
+          },
+          {
+            "service": "ssr-renderer",
+            "version": "v6.2.0",
+            "deployer": "quinn",
+            "incident_id": "INC-1008"
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "heavy_contributors",
+      "prompt": "Across repositories acme/api, acme/web, and beta/worker, find the top 3 commit authors by total lines changed (sum of additions + deletions across all their commits). Return [{author, commits, lines}] sorted by lines descending (tie-break by author ascending).",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 22551,
+        "cache_read_tokens": 7552,
+        "prompt_tokens": 30103,
+        "output_tokens": 222,
+        "reasoning_tokens": 4767,
+        "final_context_tokens": 22494,
+        "turns": 2,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 46546,
+        "answer": [
+          {
+            "author": "carol",
+            "commits": 26,
+            "lines": 11890
+          },
+          {
+            "author": "alice",
+            "commits": 16,
+            "lines": 7692
+          },
+          {
+            "author": "bob",
+            "commits": 17,
+            "lines": 7513
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 18203,
+        "cache_read_tokens": 21376,
+        "prompt_tokens": 39579,
+        "output_tokens": 438,
+        "reasoning_tokens": 81,
+        "final_context_tokens": 17950,
+        "turns": 4,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 15516,
+        "answer": [
+          {
+            "author": "carol",
+            "commits": 26,
+            "lines": 11890
+          },
+          {
+            "author": "alice",
+            "commits": 16,
+            "lines": 7692
+          },
+          {
+            "author": "bob",
+            "commits": 17,
+            "lines": 7513
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2864,
+        "cache_read_tokens": 7936,
+        "prompt_tokens": 10800,
+        "output_tokens": 448,
+        "reasoning_tokens": 110,
+        "final_context_tokens": 2576,
+        "turns": 5,
+        "tool_calls": 4,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 14268,
+        "answer": [
+          {
+            "author": "carol",
+            "commits": 26,
+            "lines": 11890
+          },
+          {
+            "author": "alice",
+            "commits": 16,
+            "lines": 7692
+          },
+          {
+            "author": "bob",
+            "commits": 17,
+            "lines": 7513
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "slow_ci_workflows",
+      "prompt": "Across all repositories, consider CI runs with status == \"success\" and branch == \"main\". Group by workflow and compute avg_sec (average duration_sec rounded to the nearest integer) and runs (count of matching runs). Return the top 3 workflows sorted by avg_sec descending (tie-break by workflow ascending) as [{workflow, avg_sec, runs}].",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 24803,
+        "cache_read_tokens": 7552,
+        "prompt_tokens": 32355,
+        "output_tokens": 140,
+        "reasoning_tokens": 1367,
+        "final_context_tokens": 24716,
+        "turns": 2,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 18271,
+        "answer": [
+          {
+            "workflow": "perf-regression",
+            "avg_sec": 725,
+            "runs": 12
+          },
+          {
+            "workflow": "e2e-cypress",
+            "avg_sec": 625,
+            "runs": 16
+          },
+          {
+            "workflow": "integration-suite",
+            "avg_sec": 395,
+            "runs": 13
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 21701,
+        "cache_read_tokens": 26752,
+        "prompt_tokens": 48453,
+        "output_tokens": 452,
+        "reasoning_tokens": 224,
+        "final_context_tokens": 21347,
+        "turns": 5,
+        "tool_calls": 4,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 17015,
+        "answer": [
+          {
+            "workflow": "perf-regression",
+            "avg_sec": 725,
+            "runs": 12
+          },
+          {
+            "workflow": "e2e-cypress",
+            "avg_sec": 625,
+            "runs": 16
+          },
+          {
+            "workflow": "integration-suite",
+            "avg_sec": 395,
+            "runs": 13
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 2570,
+        "cache_read_tokens": 3712,
+        "prompt_tokens": 6282,
+        "output_tokens": 252,
+        "reasoning_tokens": 319,
+        "final_context_tokens": 2464,
+        "turns": 3,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 10509,
+        "answer": [
+          {
+            "workflow": "perf-regression",
+            "avg_sec": 725,
+            "runs": 12
+          },
+          {
+            "workflow": "e2e-cypress",
+            "avg_sec": 625,
+            "runs": 16
+          },
+          {
+            "workflow": "integration-suite",
+            "avg_sec": 395,
+            "runs": 13
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "stale_security_issues",
+      "prompt": "Across all repositories (acme/api, acme/web, beta/worker), find the 5 oldest open GitHub issues (state == \"open\") carrying label \"security\". Return [{repo, number, title, created_at}] sorted by created_at ascending.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 11958,
+        "cache_read_tokens": 7552,
+        "prompt_tokens": 19510,
+        "output_tokens": 283,
+        "reasoning_tokens": 457,
+        "final_context_tokens": 11900,
+        "turns": 2,
+        "tool_calls": 1,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 12513,
+        "answer": [
+          {
+            "repo": "acme/api",
+            "number": 211,
+            "title": "API key prefix exposed in Prometheus metric label",
+            "created_at": "2026-02-15T15:58:05Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 250,
+            "title": "Missing RBAC check on bulk export endpoint",
+            "created_at": "2026-02-24T20:53:28Z"
+          },
+          {
+            "repo": "beta/worker",
+            "number": 478,
+            "title": "CSRF token validation fails on cross-origin preflight",
+            "created_at": "2026-03-17T13:22:23Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 219,
+            "title": "PII leaked in debug error trace when header malformed",
+            "created_at": "2026-03-17T13:23:11Z"
+          },
+          {
+            "repo": "acme/web",
+            "number": 296,
+            "title": "Race condition invalidating CDN cache purge",
+            "created_at": "2026-03-17T16:18:51Z"
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 6957,
+        "cache_read_tokens": 3712,
+        "prompt_tokens": 10669,
+        "output_tokens": 376,
+        "reasoning_tokens": 242,
+        "final_context_tokens": 6893,
+        "turns": 3,
+        "tool_calls": 2,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 14013,
+        "answer": [
+          {
+            "repo": "acme/api",
+            "number": 211,
+            "title": "API key prefix exposed in Prometheus metric label",
+            "created_at": "2026-02-15T15:58:05Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 250,
+            "title": "Missing RBAC check on bulk export endpoint",
+            "created_at": "2026-02-24T20:53:28Z"
+          },
+          {
+            "repo": "beta/worker",
+            "number": 478,
+            "title": "CSRF token validation fails on cross-origin preflight",
+            "created_at": "2026-03-17T13:22:23Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 219,
+            "title": "PII leaked in debug error trace when header malformed",
+            "created_at": "2026-03-17T13:23:11Z"
+          },
+          {
+            "repo": "acme/web",
+            "number": 296,
+            "title": "Race condition invalidating CDN cache purge",
+            "created_at": "2026-03-17T16:18:51Z"
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3025,
+        "cache_read_tokens": 5888,
+        "prompt_tokens": 8913,
+        "output_tokens": 472,
+        "reasoning_tokens": 236,
+        "final_context_tokens": 2757,
+        "turns": 4,
+        "tool_calls": 3,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 16519,
+        "answer": [
+          {
+            "repo": "acme/api",
+            "number": 211,
+            "title": "API key prefix exposed in Prometheus metric label",
+            "created_at": "2026-02-15T15:58:05Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 250,
+            "title": "Missing RBAC check on bulk export endpoint",
+            "created_at": "2026-02-24T20:53:28Z"
+          },
+          {
+            "repo": "beta/worker",
+            "number": 478,
+            "title": "CSRF token validation fails on cross-origin preflight",
+            "created_at": "2026-03-17T13:22:23Z"
+          },
+          {
+            "repo": "acme/api",
+            "number": 219,
+            "title": "PII leaked in debug error trace when header malformed",
+            "created_at": "2026-03-17T13:23:11Z"
+          },
+          {
+            "repo": "acme/web",
+            "number": 296,
+            "title": "Race condition invalidating CDN cache purge",
+            "created_at": "2026-03-17T16:18:51Z"
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "team_ops_summary",
+      "prompt": "For each engineering team owning services in cloud, compute an ops summary using the services owned by that team: open_incidents = count of incidents for the team's services with status in [\"open\", \"investigating\"]; urgent_tickets = count of Linear tickets for the team's services (matched by cloud service ownership, not ticket.team) with priority == \"urgent\" and status in [\"open\", \"in_progress\"]; unhealthy_services = count of the team's cloud services with health in [\"degraded\", \"down\"]. Return [{team, open_incidents, urgent_tickets, unhealthy_services}] sorted by open_incidents descending then team ascending.",
+      "direct": {
+        "condition": "direct",
+        "passed": true,
+        "input_tokens": 59295,
+        "cache_read_tokens": 50304,
+        "prompt_tokens": 109599,
+        "output_tokens": 358,
+        "reasoning_tokens": 2594,
+        "final_context_tokens": 59216,
+        "turns": 3,
+        "tool_calls": 6,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 38283,
+        "answer": [
+          {
+            "team": "payments",
+            "open_incidents": 14,
+            "urgent_tickets": 2,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "platform",
+            "open_incidents": 10,
+            "urgent_tickets": 5,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "core-api",
+            "open_incidents": 6,
+            "urgent_tickets": 4,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "frontend",
+            "open_incidents": 5,
+            "urgent_tickets": 5,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "data",
+            "open_incidents": 2,
+            "urgent_tickets": 6,
+            "unhealthy_services": 1
+          }
+        ],
+        "error": null
+      },
+      "opencode": {
+        "condition": "opencode",
+        "passed": true,
+        "input_tokens": 25422,
+        "cache_read_tokens": 33536,
+        "prompt_tokens": 58958,
+        "output_tokens": 639,
+        "reasoning_tokens": 299,
+        "final_context_tokens": 25337,
+        "turns": 4,
+        "tool_calls": 3,
+        "tool_errors": 0,
+        "cost": 0.0,
+        "latency_ms": 20014,
+        "answer": [
+          {
+            "team": "payments",
+            "open_incidents": 14,
+            "urgent_tickets": 2,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "platform",
+            "open_incidents": 10,
+            "urgent_tickets": 5,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "core-api",
+            "open_incidents": 6,
+            "urgent_tickets": 4,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "frontend",
+            "open_incidents": 5,
+            "urgent_tickets": 5,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "data",
+            "open_incidents": 2,
+            "urgent_tickets": 6,
+            "unhealthy_services": 1
+          }
+        ],
+        "error": null
+      },
+      "nucage": {
+        "condition": "nucage",
+        "passed": true,
+        "input_tokens": 3910,
+        "cache_read_tokens": 7680,
+        "prompt_tokens": 11590,
+        "output_tokens": 774,
+        "reasoning_tokens": 238,
+        "final_context_tokens": 3769,
+        "turns": 4,
+        "tool_calls": 5,
+        "tool_errors": 1,
+        "cost": 0.0,
+        "latency_ms": 17267,
+        "answer": [
+          {
+            "team": "payments",
+            "open_incidents": 14,
+            "urgent_tickets": 2,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "platform",
+            "open_incidents": 10,
+            "urgent_tickets": 5,
+            "unhealthy_services": 2
+          },
+          {
+            "team": "core-api",
+            "open_incidents": 6,
+            "urgent_tickets": 4,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "frontend",
+            "open_incidents": 5,
+            "urgent_tickets": 5,
+            "unhealthy_services": 1
+          },
+          {
+            "team": "data",
+            "open_incidents": 2,
+            "urgent_tickets": 6,
+            "unhealthy_services": 1
+          }
+        ],
+        "error": null
+      }
+    }
+  ]
+}

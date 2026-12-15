@@ -1,0 +1,100 @@
+{
+  "generated_at": "unix:1797316662",
+  "total_scenarios": 8,
+  "passed_scenarios": 8,
+  "failed_scenarios": 0,
+  "total_checks": 134,
+  "passed_checks": 134,
+  "total_elapsed_ms": 6158.737268000001,
+  "peak_rss_mb": 569.74609375,
+  "scenarios": [
+    {
+      "id": "recursion_bomb",
+      "name": "Recursion bomb",
+      "passed": true,
+      "elapsed_ms": 0.9301440000000001,
+      "cpu_ms": 0.0,
+      "rss_mb": 13.25,
+      "checks_passed": 3,
+      "checks_total": 3,
+      "details": "direct=0.56ms, mutual=0.24ms -> clean runtime_error, process alive"
+    },
+    {
+      "id": "memory_bomb",
+      "name": "Exponential string & memory bomb",
+      "passed": true,
+      "elapsed_ms": 69.188429,
+      "cpu_ms": 70.0,
+      "rss_mb": 21.25390625,
+      "checks_passed": 4,
+      "checks_total": 4,
+      "details": "str_bomb=runtime_error (13.0ms), range_5m=runtime_error (0.1ms), stream_5m=runtime_error (56.1ms)"
+    },
+    {
+      "id": "runaway_truncation",
+      "name": "50 MB runaway output + UTF-8 emoji boundary truncation",
+      "passed": true,
+      "elapsed_ms": 829.174812,
+      "cpu_ms": 820.0,
+      "rss_mb": 299.12109375,
+      "checks_passed": 17,
+      "checks_total": 17,
+      "details": "50MB (105917 rows) -> 32768B in 0.11ms; 16/16 emoji boundary offsets valid JSON <=32KiB (max 0.17ms)"
+    },
+    {
+      "id": "oversized_script",
+      "name": "Oversized script bomb (512 KiB)",
+      "passed": true,
+      "elapsed_ms": 0.180678,
+      "cpu_ms": 0.0,
+      "rss_mb": 299.12109375,
+      "checks_passed": 2,
+      "checks_total": 2,
+      "details": "512KiB rejected by MAX_SCRIPT_BYTES (256KiB) in 10µs / 1µs"
+    },
+    {
+      "id": "escape_fuzz",
+      "name": "Adversarial sandbox escape fuzz (60+ payloads + oracle)",
+      "passed": true,
+      "elapsed_ms": 0.6622699999999999,
+      "cpu_ms": 0.0,
+      "rss_mb": 299.18359375,
+      "checks_passed": 80,
+      "checks_total": 80,
+      "details": "80/80 blocked (75 escape payloads + 3 oracle checks + benign raw string + zero file writes)"
+    },
+    {
+      "id": "timeout_storm",
+      "name": "Concurrent timeout storm (8 loops + 20 fast queries)",
+      "passed": true,
+      "elapsed_ms": 939.267443,
+      "cpu_ms": 2360.0,
+      "rss_mb": 299.9375,
+      "checks_passed": 4,
+      "checks_total": 4,
+      "details": "20/20 fast queries in 6.9ms (max 176 µs), 8/8 timeouts fired, 0 leaked CPU ticks"
+    },
+    {
+      "id": "edge_value_fuzz",
+      "name": "NaN / Infinity / deep nesting / malformed syntax fuzz",
+      "passed": true,
+      "elapsed_ms": 7.306779000000001,
+      "cpu_ms": 20.0,
+      "rss_mb": 240.87109375,
+      "checks_passed": 18,
+      "checks_total": 18,
+      "details": "18/18 edge/fuzz inputs returned valid JSON or structured JSON error, 0 panics"
+    },
+    {
+      "id": "evil_upstream_mcp",
+      "name": "Live evil upstream MCP chaos + MCP stdio roundtrip",
+      "passed": true,
+      "elapsed_ms": 4308.270262,
+      "cpu_ms": 0.0,
+      "rss_mb": 240.99609375,
+      "checks_passed": 6,
+      "checks_total": 6,
+      "details": "ping=24ms, hang_timeout=2025ms, sigkill_eof=26ms, malformed=2026ms, orphans=0, mcp_stdio=7ms"
+    }
+  ]
+}
