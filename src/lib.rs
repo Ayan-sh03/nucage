@@ -8,7 +8,10 @@ pub mod value;
 
 pub use bench::{render_markdown, run as run_bench};
 pub use data::{
-    load_tasks, load_tasks_for_suite, search_catalog, Catalog, Suite, Task, ToolRegistry,
+    execute_nu_description, load_tasks, load_tasks_for_suite, search_catalog, Catalog, Suite,
+    Task, ToolRegistry, SEARCH_TOOLS_DESCRIPTION,
 };
 pub use sandbox::{Sandbox, SandboxStats, MAX_OUTPUT_BYTES, MAX_SCRIPT_BYTES, TIMEOUT};
-pub use upstream::MAX_UPSTREAM_BYTES;
+pub use upstream::{
+    ServerConfig as UpstreamServerConfig, UpstreamConfig, Upstreams, MAX_UPSTREAM_BYTES,
+};

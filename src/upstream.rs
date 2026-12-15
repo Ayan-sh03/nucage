@@ -31,12 +31,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_UPSTREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 4096;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpstreamConfig {
     pub servers: BTreeMap<String, ServerConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerConfig {
     Stdio {
@@ -79,14 +79,46 @@ impl Upstreams {
     }
 
     pub fn connect_with_timeout(path: &Path, call_timeout: Duration) -> Result<Self> {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading upstream config {}", path.display()))?;
-        let config: UpstreamConfig = serde_json::from_str(&text)
-            .with_context(|| format!("parsing upstream config {}", path.display()))?;
+        let config = read_config(path)?;
+        Self::connect_config_with_timeout(config, call_timeout)
+    }
+
+    /// Connect all servers from an in-memory config. Fails if the config has no
+    /// servers or if any server fails to connect / list tools.
+    pub fn connect_config(config: UpstreamConfig) -> Result<Self> {
+        Self::connect_config_with_timeout(config, configured_call_timeout())
+    }
+
+    pub fn connect_config_with_timeout(
+        config: UpstreamConfig,
+        call_timeout: Duration,
+    ) -> Result<Self> {
         if config.servers.is_empty() {
             anyhow::bail!("upstream config has no servers");
         }
+        let (upstreams, _) = Self::connect_inner(config, call_timeout, false)?;
+        Ok(upstreams)
+    }
 
+    /// Connect each server independently. Servers that fail to spawn, handshake
+    /// or list tools are skipped and reported as `"{name}: {err:#}"` strings.
+    /// An empty config (or all servers failing) yields an empty `Upstreams`.
+    pub fn connect_config_resilient(config: UpstreamConfig) -> Result<(Self, Vec<String>)> {
+        Self::connect_config_resilient_with_timeout(config, configured_call_timeout())
+    }
+
+    pub fn connect_config_resilient_with_timeout(
+        config: UpstreamConfig,
+        call_timeout: Duration,
+    ) -> Result<(Self, Vec<String>)> {
+        Self::connect_inner(config, call_timeout, true)
+    }
+
+    fn connect_inner(
+        config: UpstreamConfig,
+        call_timeout: Duration,
+        resilient: bool,
+    ) -> Result<(Self, Vec<String>)> {
         let max_bytes = configured_max_upstream_bytes();
         let connect_timeout = configured_connect_timeout();
 
@@ -95,81 +127,76 @@ impl Upstreams {
             .build()
             .context("building upstream tokio runtime")?;
 
-        let mut servers = Vec::new();
-        let mut routes = HashMap::new();
-        let mut tools = Vec::new();
+        let mut upstreams = Self {
+            runtime: Some(runtime),
+            servers: Vec::new(),
+            routes: HashMap::new(),
+            catalog: Catalog { tools: Vec::new() },
+            call_timeout,
+            max_bytes,
+        };
+        let mut errors = Vec::new();
 
         for (name, server_config) in config.servers {
             eprintln!("[nucage] connecting upstream `{name}`");
-            let (client, mut child) = runtime
-                .block_on(async {
-                    tokio::time::timeout(
-                        connect_timeout,
-                        connect_one(&name, &server_config, call_timeout, max_bytes),
-                    )
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "connecting upstream `{name}` timed out after {}",
-                            format_duration(connect_timeout)
-                        )
-                    })?
-                })
-                .with_context(|| format!("connecting upstream `{name}`"))?;
-
-            let listed_res = runtime.block_on(async {
-                tokio::time::timeout(connect_timeout, client.list_all_tools())
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "listing tools from `{name}` timed out after {}",
-                            format_duration(connect_timeout)
-                        )
-                    })?
-                    .map_err(anyhow::Error::from)
-            });
-
-            let listed = match listed_res {
-                Ok(listed) => listed,
+            let runtime = upstreams
+                .runtime
+                .as_ref()
+                .context("upstream runtime is shut down")?;
+            let result = connect_and_list(
+                runtime,
+                &name,
+                &server_config,
+                call_timeout,
+                connect_timeout,
+                max_bytes,
+            );
+            let (client, child, listed) = match result {
+                Ok(ok) => ok,
                 Err(err) => {
-                    if let Some(ch) = child.as_mut() {
-                        runtime.block_on(kill_and_reap(ch));
+                    if resilient {
+                        eprintln!("[nucage] upstream `{name}` failed: {err:#}");
+                        errors.push(format!("{name}: {err:#}"));
+                        continue;
                     }
-                    drop(client);
-                    return Err(err).with_context(|| format!("listing tools from `{name}`"));
+                    // `upstreams` drops here, reaping already-connected children.
+                    return Err(err);
                 }
             };
 
             let listed_count = listed.len();
-            let server_index = servers.len();
+            let server_index = upstreams.servers.len();
             for tool in listed {
                 let original = tool.name.to_string();
                 let op = format!("{}_{}", sanitize(&name), sanitize(&original));
-                routes.insert(
+                upstreams.routes.insert(
                     op.clone(),
                     Route {
                         server: server_index,
                         tool: original.clone(),
                     },
                 );
-                tools.push(to_tool_def(&name, &op, &tool));
+                upstreams.catalog.tools.push(to_tool_def(&name, &op, &tool));
             }
             eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
-            servers.push(UpstreamServer {
+            upstreams.servers.push(UpstreamServer {
                 name,
                 client,
                 child,
             });
         }
 
-        Ok(Self {
-            runtime: Some(runtime),
-            servers,
-            routes,
-            catalog: Catalog { tools },
-            call_timeout,
-            max_bytes,
-        })
+        Ok((upstreams, errors))
+    }
+
+    /// Number of successfully connected upstream servers.
+    pub fn server_count(&self) -> usize {
+        self.servers.len()
+    }
+
+    /// Names of successfully connected upstream servers, in connection order.
+    pub fn server_names(&self) -> Vec<String> {
+        self.servers.iter().map(|s| s.name.clone()).collect()
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -235,6 +262,63 @@ impl Upstreams {
                 "upstream `{}` tool `{}` task terminated unexpectedly",
                 server.name, route.tool
             )),
+        }
+    }
+}
+
+fn read_config(path: &Path) -> Result<UpstreamConfig> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading upstream config {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parsing upstream config {}", path.display()))
+}
+
+/// Connect one server and list its tools, bounded by `connect_timeout` for each
+/// phase. On listing failure the spawned child (if any) is killed and reaped.
+fn connect_and_list(
+    runtime: &Runtime,
+    name: &str,
+    server_config: &ServerConfig,
+    call_timeout: Duration,
+    connect_timeout: Duration,
+    max_bytes: usize,
+) -> Result<(Client, Option<Child>, Vec<Tool>)> {
+    let (client, mut child) = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                connect_timeout,
+                connect_one(name, server_config, call_timeout, max_bytes),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "connecting upstream `{name}` timed out after {}",
+                    format_duration(connect_timeout)
+                )
+            })?
+        })
+        .with_context(|| format!("connecting upstream `{name}`"))?;
+
+    let listed_res = runtime.block_on(async {
+        tokio::time::timeout(connect_timeout, client.list_all_tools())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "listing tools from `{name}` timed out after {}",
+                    format_duration(connect_timeout)
+                )
+            })?
+            .map_err(anyhow::Error::from)
+    });
+
+    match listed_res {
+        Ok(listed) => Ok((client, child, listed)),
+        Err(err) => {
+            if let Some(ch) = child.as_mut() {
+                runtime.block_on(kill_and_reap(ch));
+            }
+            drop(client);
+            Err(err).with_context(|| format!("listing tools from `{name}`"))
         }
     }
 }
