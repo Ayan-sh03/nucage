@@ -1,4 +1,4 @@
-use crate::data::{Catalog, ToolRegistry};
+use crate::data::{Catalog, Suite, ToolRegistry};
 use crate::sandbox::Sandbox;
 use anyhow::{Context, Result};
 use rmcp::model::{
@@ -30,33 +30,45 @@ impl McpMode {
 
 /// Start the rmcp server on stdio and run until the client closes the pipe.
 pub fn serve(mode: McpMode, upstreams: Option<&std::path::Path>) -> Result<()> {
-    let (registry, catalog) = ToolRegistry::load_with_upstreams(upstreams)?;
+    serve_suite(mode, Suite::Default, upstreams)
+}
+
+/// Start the rmcp server on stdio for a specific benchmark suite.
+pub fn serve_suite(mode: McpMode, suite: Suite, upstreams: Option<&std::path::Path>) -> Result<()> {
+    let (registry, catalog) = ToolRegistry::load_for_suite(suite, upstreams)?;
     let sandbox = Arc::new(Sandbox::new(Arc::new(registry), catalog.clone())?);
+    let cached_tools = Arc::new(tool_defs(mode, &catalog));
     let handler = NucageServer {
         mode,
-        catalog,
-        sandbox,
+        catalog: Arc::new(catalog),
+        cached_tools,
+        sandbox: sandbox.clone(),
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    runtime.block_on(async move {
+    let serve_result = runtime.block_on(async move {
         let service = handler
             .serve(rmcp::transport::stdio())
             .await
             .context("starting rmcp stdio server")?;
         service.waiting().await.context("rmcp server task")?;
         Ok::<(), anyhow::Error>(())
-    })?;
-    Ok(())
+    });
+    // Explicitly drop the runtime before the final Arc<Sandbox> drops so any
+    // upstream child processes are reaped synchronously outside Tokio.
+    drop(runtime);
+    drop(sandbox);
+    serve_result
 }
 
 #[derive(Clone)]
 struct NucageServer {
     mode: McpMode,
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
+    cached_tools: Arc<Vec<Tool>>,
     sandbox: Arc<Sandbox>,
 }
 
@@ -69,10 +81,10 @@ impl ServerHandler for NucageServer {
         };
         let instructions = match self.mode {
             McpMode::Direct => {
-                "Mock GitHub API. Call the tools to answer the user's question.".to_string()
+                "Mock API tools. Call the tools to answer the user's question.".to_string()
             }
             McpMode::Nu => {
-                "Nushell Code Mode. Use search_tools if a command is missing, then execute_nu with one pipeline. The execute_nu description contains a command index and a syntax cheat sheet.".to_string()
+                "Nushell Code Mode. Call search_tools first when tool flags are not inlined, then execute_nu with one pipeline that filters, aggregates, and selects only needed fields inside Nushell.".to_string()
             }
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -86,10 +98,9 @@ impl ServerHandler for NucageServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(tool_defs(
-            self.mode,
-            &self.catalog,
-        )))
+        Ok(ListToolsResult::with_all_items(
+            self.cached_tools.as_ref().clone(),
+        ))
     }
 
     async fn call_tool(
@@ -97,8 +108,7 @@ impl ServerHandler for NucageServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
-        let args = request.arguments.unwrap_or_default();
-        let args = Value::Object(args);
+        let mut args = request.arguments.unwrap_or_default();
 
         match self.mode {
             McpMode::Nu => match request.name.as_ref() {
@@ -109,8 +119,7 @@ impl ServerHandler for NucageServer {
                     Ok(text_result(serde_json::to_string(&result).unwrap_or_default()).into())
                 }
                 "execute_nu" => {
-                    let Some(code) = args.get("code").and_then(Value::as_str).map(str::to_string)
-                    else {
+                    let Some(Value::String(code)) = args.remove("code") else {
                         return Ok(CallToolResult::error(vec![ContentBlock::text(
                             "execute_nu requires a `code` string",
                         )])
@@ -119,10 +128,10 @@ impl ServerHandler for NucageServer {
                     let sandbox = self.sandbox.clone();
                     match tokio::task::spawn_blocking(move || sandbox.execute(&code)).await {
                         Ok(Ok(out)) => Ok(text_result(out.json).into()),
-                        Ok(Err(e)) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                            "{e}"
-                        ))])
-                        .into()),
+                        Ok(Err(e)) => {
+                            Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])
+                                .into())
+                        }
                         Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                             "execution task failed: {e}"
                         ))])
@@ -135,12 +144,10 @@ impl ServerHandler for NucageServer {
                 )),
             },
             McpMode::Direct => {
-                let map = args.as_object().cloned().unwrap_or_default();
                 let registry = self.sandbox.registry().clone();
-                let name = request.name.to_string();
-                // Upstream calls block on their own runtime, so keep the async
-                // server runtime free.
-                let result = tokio::task::spawn_blocking(move || registry.call(&name, &map)).await;
+                let name = request.name.into_owned();
+                // Upstream calls run on their own runtime; keep the async server runtime free.
+                let result = tokio::task::spawn_blocking(move || registry.call(&name, &args)).await;
                 match result {
                     Ok(Ok(value)) => {
                         Ok(text_result(serde_json::to_string(&value).unwrap_or_default()).into())
@@ -165,12 +172,12 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
         return vec![
             Tool::new(
                 "search_tools",
-                "Search tools by keyword. Returns compact matches, or full schemas on single match or detail=true.",
+                crate::data::SEARCH_TOOLS_DESCRIPTION,
                 json!({
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Keyword to search for" },
-                        "detail": { "type": "boolean", "description": "Return full parameter schemas and examples" }
+                        "detail": { "type": "boolean", "description": "Return full JSON schemas for top 3 matches" }
                     },
                     "required": ["query"]
                 })
