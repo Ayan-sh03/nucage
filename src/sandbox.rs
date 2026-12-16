@@ -2259,9 +2259,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         let payload: JsonValue = serde_json::from_str(&err).unwrap();
+        let msg = payload["message"].as_str().unwrap();
         assert_eq!(payload["kind"], "sandbox_error");
-        assert!(err.contains("blocked external call 'acme/api'"), "{err}");
-        assert!(err.contains("quote it: \"acme/api\""), "{err}");
+        assert!(msg.contains("blocked external call 'acme/api'"), "{err}");
+        assert!(msg.contains("quote it: \"acme/api\""), "{err}");
 
         let err2 = sandbox().execute("if true { ^ls }").unwrap_err().to_string();
         let payload2: JsonValue = serde_json::from_str(&err2).unwrap();
@@ -2272,8 +2273,10 @@ mod tests {
     #[test]
     fn unquoted_string_names_the_offending_token() {
         let err = sandbox().execute("acme/api").unwrap_err().to_string();
-        assert!(err.contains("blocked external call 'acme/api'"), "{err}");
-        assert!(err.contains("quote it: \"acme/api\""), "{err}");
+        let payload: JsonValue = serde_json::from_str(&err).unwrap();
+        let msg = payload["message"].as_str().unwrap();
+        assert!(msg.contains("blocked external call 'acme/api'"), "{err}");
+        assert!(msg.contains("quote it: \"acme/api\""), "{err}");
     }
 
     #[test]
@@ -2339,7 +2342,7 @@ mod tests {
     fn allowlist_has_no_filesystem_or_network_commands() {
         let sandbox = sandbox();
         for (name, id) in sandbox.parse_engine.get_decls_sorted(false) {
-            let category = sandbox.parse_engine.get_decl(id).signature().category();
+            let category = sandbox.parse_engine.get_decl(id).signature().category;
             assert!(
                 !matches!(
                     category,
