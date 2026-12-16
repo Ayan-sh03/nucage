@@ -1,0 +1,277 @@
+{
+  "scale_compile": {
+    "100_json": {
+      "spec_bytes": 67954,
+      "compiled_tools": 100,
+      "tools_startup_p50_ms": 7.94,
+      "tools_startup_min_ms": 7.28,
+      "exec_startup_p50_ms": 9.18,
+      "exec_startup_min_ms": 8.1
+    },
+    "100_yaml": {
+      "spec_bytes": 44668,
+      "compiled_tools": 100,
+      "tools_startup_p50_ms": 9.78,
+      "tools_startup_min_ms": 7.76,
+      "exec_startup_p50_ms": 9.9,
+      "exec_startup_min_ms": 9.04
+    },
+    "500_json": {
+      "spec_bytes": 317715,
+      "compiled_tools": 500,
+      "tools_startup_p50_ms": 20.58,
+      "tools_startup_min_ms": 20.3,
+      "exec_startup_p50_ms": 25.2,
+      "exec_startup_min_ms": 24.69
+    },
+    "500_yaml": {
+      "spec_bytes": 210669,
+      "compiled_tools": 500,
+      "tools_startup_p50_ms": 32.76,
+      "tools_startup_min_ms": 27.65,
+      "exec_startup_p50_ms": 29.96,
+      "exec_startup_min_ms": 28.93
+    }
+  },
+  "turn0_tokens": {
+    "100_endpoints": {
+      "direct_tools": 100,
+      "direct_bytes": 52068,
+      "direct_tokens": 12290,
+      "nu_tools": 2,
+      "nu_bytes": 1667,
+      "nu_tokens": 423,
+      "token_reduction_pct": 96.56,
+      "byte_reduction_pct": 96.8
+    },
+    "500_endpoints": {
+      "direct_tools": 500,
+      "direct_bytes": 263456,
+      "direct_tokens": 63687,
+      "nu_tools": 2,
+      "nu_bytes": 1667,
+      "nu_tokens": 423,
+      "token_reduction_pct": 99.34,
+      "byte_reduction_pct": 99.37
+    }
+  },
+  "streaming": {
+    "1mb": {
+      "payload_bytes": 1082182,
+      "p50_ms": 17.27,
+      "min_ms": 15.27,
+      "exact_match": true
+    },
+    "5mb": {
+      "payload_bytes": 5274077,
+      "p50_ms": 53.72,
+      "min_ms": 48.59,
+      "exact_match": true
+    }
+  },
+  "par_each": {
+    "users": 8,
+    "per_call_delay_ms": 50,
+    "serial_floor_ms": 400,
+    "actual_wall_ms": 199.06,
+    "exact_match": true
+  },
+  "checks": [
+    {
+      "name": "scale_compile_100_json",
+      "passed": true,
+      "detail": "size=67,954B, tools=100/100, tools_p50=7.9ms, exec_p50=9.2ms"
+    },
+    {
+      "name": "scale_compile_100_yaml",
+      "passed": true,
+      "detail": "size=44,668B, tools=100/100, tools_p50=9.8ms, exec_p50=9.9ms"
+    },
+    {
+      "name": "scale_compile_500_json",
+      "passed": true,
+      "detail": "size=317,715B, tools=500/500, tools_p50=20.6ms, exec_p50=25.2ms"
+    },
+    {
+      "name": "scale_compile_500_yaml",
+      "passed": true,
+      "detail": "size=210,669B, tools=500/500, tools_p50=32.8ms, exec_p50=30.0ms"
+    },
+    {
+      "name": "turn0_tokens_100_endpoints",
+      "passed": true,
+      "detail": "direct=12,290 tok (52,068B, 100 tools) -> nu=423 tok (1,667B, 2 tools) = -96.56% tokens"
+    },
+    {
+      "name": "turn0_tokens_500_endpoints",
+      "passed": true,
+      "detail": "direct=63,687 tok (263,456B, 500 tools) -> nu=423 tok (1,667B, 2 tools) = -99.34% tokens"
+    },
+    {
+      "name": "tools_json_yaml_and_name_prefix",
+      "passed": true,
+      "detail": "json==yaml (12 GET tools), name=spec prefix ok (`acme chaos-echo401`)"
+    },
+    {
+      "name": "returns_extraction_and_auth_header_excluded",
+      "passed": true,
+      "detail": "line=`acme list-users [--role string] [--tags any] [--x-trace-id string] - List all users with optional role and tags filter. Returns: id, name, role, region.`"
+    },
+    {
+      "name": "mixed_upstreams_stdio_plus_openapi",
+      "passed": true,
+      "detail": "out={\"stdio_users\":10,\"rest_users\":8} (13.0ms) err==\u001b[0mtrue\n\u001b[2m2026-12-16T04:03:41.299309Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::sandbox\u001b[0m\u001b[2m:\u001b[0m execute_nu ok \u001b[3melapsed_ms\u001b[0m\u001b[2m=\u001b[0m2 \u001b[3moutput_bytes\u001b[0m\u001b[2m=\u001b[0m33 \u001b[3mtruncated\u001b[0m\u001b[2m=\u001b[0mfalse"
+    },
+    {
+      "name": "exec_query_array_and_header_params",
+      "passed": true,
+      "detail": "matched=2 rows=[{'id': 'u3', 'role': 'eng', 'matched_tags': ['alpha', 'beta'], 'trace_id': 'tr-99'}, {'id': 'u6', 'role': 'eng', 'matched_tags': ['alpha', 'beta'], 'trace_id': 'tr-99'}]"
+    },
+    {
+      "name": "exec_path_and_query_percent_encoding",
+      "passed": true,
+      "detail": "server_saw={'raw_path': '/items/hello%20world%2Fa%3Fb%3D1%23c?q=x%26y%3D2', 'path': '/items/hello%20world%2Fa%3Fb%3D1%23c', 'query': 'q=x%26y%3D2', 'qs': {'q': ['x&y=2']}}"
+    },
+    {
+      "name": "exec_write_flat_flags_and_body_flag",
+      "passed": true,
+      "detail": "flat={\"id\":\"u-new\",\"created\":{\"name\":\"Alice\",\"role\":\"eng\",\"region\":\"us\"}} body={\"id\":\"u-new\",\"created\":{\"name\":\"Bob\",\"role\":\"ops\",\"nested\":{\"k\":42}}}"
+    },
+    {
+      "name": "parallel_par_each_rest_join",
+      "passed": true,
+      "detail": "8x50ms calls joined in 199.1ms (serial floor 400ms), exact_match=True"
+    },
+    {
+      "name": "rest_json_streaming_1mb",
+      "passed": true,
+      "detail": "payload=1,082,182B, p50=17.3ms (min 15.3ms), exact_match=True"
+    },
+    {
+      "name": "rest_json_streaming_5mb",
+      "passed": true,
+      "detail": "payload=5,274,077B, p50=53.7ms (min 48.6ms), exact_match=True"
+    },
+    {
+      "name": "mcp_mode_nu_e2e_jsonrpc",
+      "passed": true,
+      "detail": "tools=['search_tools', 'execute_nu'], search_matches=1, execute_nu=[{'id': 'u3', 'sum': 375}, {'id': 'u6', 'sum': 750}]"
+    },
+    {
+      "name": "security_read_only_default_vs_allow_writes",
+      "passed": true,
+      "detail": "read_only=12 tools (0 writes), --allow-writes=16 tools (all 4 writes present)"
+    },
+    {
+      "name": "security_config_read_only_allow_methods_and_filters",
+      "passed": true,
+      "detail": "read_only=false ok=True, allow_methods=[GET,POST] ok=True, include_tags+paths=['flt_delete_item', 'flt_get_item', 'flt_patch_item', 'flt_update_item']"
+    },
+    {
+      "name": "security_secret_isolation_and_redaction",
+      "passed": true,
+      "detail": "server_received_real_secret=True, env_clean=True, tools_clean=True, 401_redacted=True, 500_redacted=True"
+    },
+    {
+      "name": "ssrf_call_127_0_0_1",
+      "passed": true,
+      "detail": "rc=1 (4.5ms) msg=[nucage] connecting upstream `s`\n[nucage] upstream `s` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.881554Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::s"
+    },
+    {
+      "name": "ssrf_call_localhost",
+      "passed": true,
+      "detail": "rc=1 (6.2ms) msg=[nucage] connecting upstream `s`\n[nucage] upstream `s` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.887902Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::s"
+    },
+    {
+      "name": "ssrf_call_imds_169_254",
+      "passed": true,
+      "detail": "rc=1 (4.7ms) msg=[nucage] connecting upstream `s`\n[nucage] upstream `s` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.893152Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::s"
+    },
+    {
+      "name": "ssrf_call_ipv6_loopback",
+      "passed": true,
+      "detail": "rc=1 (5.1ms) msg=[nucage] connecting upstream `s`\n[nucage] upstream `s` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.898839Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::s"
+    },
+    {
+      "name": "ssrf_call_decimal_loopback",
+      "passed": true,
+      "detail": "rc=1 (6.3ms) msg=[nucage] connecting upstream `s`\n[nucage] upstream `s` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.904647Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnucage::s"
+    },
+    {
+      "name": "ssrf_spec_fetch_127_0_0_1",
+      "passed": true,
+      "detail": "rc=1 (3.5ms) msg=[nucage] connecting upstream `s`\nError: compiling OpenAPI upstream `s`\n\nCaused by:\n    SSRF blocked: private/restricted IP 127.0.0.1 (set al"
+    },
+    {
+      "name": "ssrf_spec_fetch_localhost",
+      "passed": true,
+      "detail": "rc=1 (3.6ms) msg=[nucage] connecting upstream `s`\nError: compiling OpenAPI upstream `s`\n\nCaused by:\n    SSRF blocked: restricted host `localhost` (set allow_"
+    },
+    {
+      "name": "ssrf_spec_fetch_imds",
+      "passed": true,
+      "detail": "rc=1 (3.6ms) msg=[nucage] connecting upstream `s`\nError: compiling OpenAPI upstream `s`\n\nCaused by:\n    SSRF blocked: private/restricted IP 169.254.169.254 ("
+    },
+    {
+      "name": "ssrf_302_redirect_to_imds_on_call",
+      "passed": true,
+      "detail": "rc=1 msg=[nucage] connecting upstream `acme`\n[nucage] upstream `acme` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.921611Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnuc"
+    },
+    {
+      "name": "ssrf_302_redirect_to_imds_on_spec_fetch",
+      "passed": true,
+      "detail": "rc=1 msg=[nucage] connecting upstream `s`\nError: compiling OpenAPI upstream `s`\n\nCaused by:\n    SSRF blocked: redirect to cloud metadata IP 169.254.1"
+    },
+    {
+      "name": "path_traversal_dotdot_admin",
+      "passed": true,
+      "detail": "input='../../admin' -> server_path='/items/%2E%2E%2F%2E%2E%2Fadmin' query=''"
+    },
+    {
+      "name": "path_traversal_slash_query_frag",
+      "passed": true,
+      "detail": "input='foo/bar?evil=1#frag' -> server_path='/items/foo%2Fbar%3Fevil%3D1%23frag' query=''"
+    },
+    {
+      "name": "path_traversal_encoded_dotdot",
+      "passed": true,
+      "detail": "input='%2e%2e' -> server_path='/items/%252e%252e' query=''"
+    },
+    {
+      "name": "path_traversal_bare_dotdot_items",
+      "passed": true,
+      "detail": "input='..' -> rc=1, server_hits=0, msg=n\":13,\"label\":\"invalid path parameter `id`: dot-segment traversal (`..`) is not allowed\",\"snippet\":\"acme get-item\"}],\"kind\":\"runtime_error\"}"
+    },
+    {
+      "name": "path_traversal_bare_dot_items",
+      "passed": true,
+      "detail": "input='.' -> rc=1, server_hits=0, msg=en\":13,\"label\":\"invalid path parameter `id`: dot-segment traversal (`.`) is not allowed\",\"snippet\":\"acme get-item\"}],\"kind\":\"runtime_error\"}"
+    },
+    {
+      "name": "path_traversal_bare_dotdot_nested_orders",
+      "passed": true,
+      "detail": "input='..' -> rc=1, server_hits=0, msg=abel\":\"invalid path parameter `id`: dot-segment traversal (`..`) is not allowed\",\"snippet\":\"acme list-user-orders\"}],\"kind\":\"runtime_error\"}"
+    },
+    {
+      "name": "chaos_circular_and_deep_refs",
+      "passed": true,
+      "detail": "rc=0 out=8 (5.1ms) err=[nucage] connecting upstream `cyc`\n[nucage] upstream `cyc` connected (1 tools)\n\u001b[2m2026-12-16T04:03:41.963889Z\u001b[0m \u001b[32m"
+    },
+    {
+      "name": "chaos_20mb_content_length",
+      "passed": true,
+      "detail": "rc=1 (7.4ms) msg=[nucage] connecting upstream `acme`\n[nucage] upstream `acme` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.970155Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnuc"
+    },
+    {
+      "name": "chaos_20mb_chunked_stream",
+      "passed": true,
+      "detail": "rc=1 (28.1ms) msg=[nucage] connecting upstream `acme`\n[nucage] upstream `acme` connected (12 tools)\n\u001b[2m2026-12-16T04:03:41.979866Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnuc"
+    },
+    {
+      "name": "chaos_hanging_endpoint_1s_timeout",
+      "passed": true,
+      "detail": "rc=1 elapsed=1010.1ms msg=[nucage] connecting upstream `acme`\n[nucage] upstream `acme` connected (12 tools)\n\u001b[2m2026-12-16T04:03:42.006417Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mnuc"
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,303 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-16T04:34:59Z",
+    "host_os": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.36",
+    "cpu_count": 4,
+    "nucage_bin": "/home/ayan/nucage/target/release/nucage",
+    "nucage_git_sha": "08679c0",
+    "executor_version": "executor v1.6.11",
+    "executor_bin": "/tmp/executor-bench/node_modules/executor-linux-x64/bin/executor",
+    "tokenizer": "cl100k_base (tiktoken-rs)",
+    "warm_runs": 20,
+    "warmup_runs": 3,
+    "payload_sizes_bytes": {
+      "small_100_rows": 25000,
+      "1mb_array": 1000243,
+      "1mb_rows": 3681,
+      "5mb_array": 5000158,
+      "5mb_rows": 18401
+    }
+  },
+  "footprint": {
+    "nucage_single_binary_mb": 31.44,
+    "nucage_runtime_deps": 0,
+    "executor_main_binary_mb": 125.05,
+    "executor_linux_x64_pkg_mb": 299.01,
+    "executor_npm_node_modules_mb": 471.76,
+    "node_runtime_binary_mb": 114.61,
+    "ratio_platform_pkg_vs_nucage": 9.5,
+    "ratio_npm_install_vs_nucage": 15.0
+  },
+  "spec_load_and_startup": {
+    "100_json": {
+      "spec_bytes": 73936,
+      "endpoints": 100,
+      "nucage_uncached_p50_ms": 7.46,
+      "nucage_cached_p50_ms": 6.71,
+      "executor_daemon_boot_p50_ms": 665.45,
+      "executor_add_spec_p50_ms": 211.51,
+      "executor_connect_p50_ms": 147.49,
+      "executor_total_cold_p50_ms": 1024.45,
+      "executor_cached_restart_p50_ms": 587.1,
+      "speedup_uncached_vs_executor_total_cold": 137.4,
+      "speedup_cached_vs_executor_cached_restart": 87.5
+    },
+    "100_yaml": {
+      "spec_bytes": 45271,
+      "endpoints": 100,
+      "nucage_uncached_p50_ms": 6.92,
+      "nucage_cached_p50_ms": 4.71,
+      "executor_daemon_boot_p50_ms": 621.32,
+      "executor_add_spec_p50_ms": 202.29,
+      "executor_connect_p50_ms": 124.08,
+      "executor_total_cold_p50_ms": 968.11,
+      "executor_cached_restart_p50_ms": 582.79,
+      "speedup_uncached_vs_executor_total_cold": 139.8,
+      "speedup_cached_vs_executor_cached_restart": 123.7
+    },
+    "500_json": {
+      "spec_bytes": 323656,
+      "endpoints": 500,
+      "nucage_uncached_p50_ms": 14.57,
+      "nucage_cached_p50_ms": 9.7,
+      "executor_daemon_boot_p50_ms": 622.17,
+      "executor_add_spec_p50_ms": 433.0,
+      "executor_connect_p50_ms": 312.72,
+      "executor_total_cold_p50_ms": 1334.34,
+      "executor_cached_restart_p50_ms": 563.16,
+      "speedup_uncached_vs_executor_total_cold": 91.6,
+      "speedup_cached_vs_executor_cached_restart": 58.0
+    },
+    "500_yaml": {
+      "spec_bytes": 211231,
+      "endpoints": 500,
+      "nucage_uncached_p50_ms": 20.66,
+      "nucage_cached_p50_ms": 10.0,
+      "executor_daemon_boot_p50_ms": 598.26,
+      "executor_add_spec_p50_ms": 455.64,
+      "executor_connect_p50_ms": 293.42,
+      "executor_total_cold_p50_ms": 1348.32,
+      "executor_cached_restart_p50_ms": 557.61,
+      "speedup_uncached_vs_executor_total_cold": 65.3,
+      "speedup_cached_vs_executor_cached_restart": 55.8
+    }
+  },
+  "memory_rss": {
+    "100_endpoints": {
+      "nucage_mcp_rss_mb": 19.34,
+      "nucage_mcp_pss_mb": 17.49,
+      "executor_http_daemon_rss_mb": 220.55,
+      "executor_http_daemon_pss_mb": 218.51,
+      "executor_stdio_combined_rss_mb": 372.33,
+      "ratio_executor_http_vs_nucage": 11.4,
+      "ratio_executor_stdio_vs_nucage": 19.3
+    },
+    "500_endpoints": {
+      "nucage_mcp_rss_mb": 27.53,
+      "nucage_mcp_pss_mb": 25.69,
+      "executor_http_daemon_rss_mb": 222.28,
+      "executor_http_daemon_pss_mb": 220.15,
+      "executor_stdio_combined_rss_mb": 374.71,
+      "ratio_executor_http_vs_nucage": 8.1,
+      "ratio_executor_stdio_vs_nucage": 13.6
+    }
+  },
+  "turn0_and_code_tokens": {
+    "direct_mcp_100_ops": {
+      "tool_count": 100,
+      "bytes": 51348,
+      "tokens": 12134
+    },
+    "direct_mcp_500_ops": {
+      "tool_count": 500,
+      "bytes": 262700,
+      "tokens": 63507
+    },
+    "nucage_mode_nu": {
+      "tool_count": 2,
+      "tool_names": [
+        "search_tools",
+        "execute_nu"
+      ],
+      "bytes": 1667,
+      "tokens": 423
+    },
+    "executor_default_mcp": {
+      "tool_count": 7,
+      "tool_names": [
+        "execute",
+        "skills",
+        "resume",
+        "create-artifact",
+        "edit-artifact",
+        "list-artifacts",
+        "show-artifact"
+      ],
+      "bytes": 10212,
+      "tokens": 2330
+    },
+    "executor_no_artifacts_mcp": {
+      "tool_count": 3,
+      "tool_names": [
+        "execute",
+        "skills",
+        "resume"
+      ],
+      "bytes": 2433,
+      "tokens": 548
+    },
+    "executor_turn1_skills_execute_doc_tokens": 1322,
+    "executor_effective_turn0_plus_skill_default_tokens": 3652,
+    "executor_effective_turn0_plus_skill_no_artifacts_tokens": 1870,
+    "script_code_tokens": {
+      "simple_get_filter_select": {
+        "nu_tokens": 22,
+        "js_tokens": 72,
+        "nu_savings_pct": 69.4,
+        "nu_chars": 96,
+        "js_chars": 258
+      },
+      "parallel_8way_fanout": {
+        "nu_tokens": 35,
+        "js_tokens": 122,
+        "nu_savings_pct": 71.3,
+        "nu_chars": 106,
+        "js_chars": 379
+      },
+      "filter_1mb_json_array": {
+        "nu_tokens": 27,
+        "js_tokens": 81,
+        "nu_savings_pct": 66.7,
+        "nu_chars": 104,
+        "js_chars": 272
+      },
+      "filter_5mb_json_array": {
+        "nu_tokens": 27,
+        "js_tokens": 81,
+        "nu_savings_pct": 66.7,
+        "nu_chars": 104,
+        "js_chars": 272
+      }
+    },
+    "script_code_total": {
+      "nu_tokens": 111,
+      "js_tokens": 356,
+      "nu_savings_pct": 68.8
+    }
+  },
+  "warm_execution": {
+    "simple_get_filter_select": {
+      "description": "GET /bench/items (100 rows) -> filter priority=='critical' && active==true -> select id, region, score",
+      "ground_truth_rows": 15,
+      "nucage": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 0.71,
+        "p50_ms": 0.8,
+        "p95_ms": 1.06,
+        "mean_ms": 0.87,
+        "max_ms": 1.57,
+        "post_rss_mb": 21.68
+      },
+      "executor": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 15.97,
+        "p50_ms": 19.08,
+        "p95_ms": 26.2,
+        "mean_ms": 20.23,
+        "max_ms": 26.59,
+        "post_rss_mb": 257.75
+      },
+      "speedup_p50_nucage_vs_executor": 23.85,
+      "speedup_p95_nucage_vs_executor": 24.72
+    },
+    "parallel_8way_fanout": {
+      "description": "8-way parallel GET /bench/item/{idx} (idx 1..8) sorted by id",
+      "ground_truth_rows": 8,
+      "nucage": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 2.17,
+        "p50_ms": 2.62,
+        "p95_ms": 3.37,
+        "mean_ms": 2.63,
+        "max_ms": 3.43,
+        "post_rss_mb": 21.99
+      },
+      "executor": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 33.89,
+        "p50_ms": 41.86,
+        "p95_ms": 52.98,
+        "mean_ms": 43.15,
+        "max_ms": 58.22,
+        "post_rss_mb": 280.32
+      },
+      "verified_max_concurrent_requests": {
+        "nucage": 4,
+        "executor": 8
+      },
+      "speedup_p50_nucage_vs_executor": 15.98,
+      "speedup_p95_nucage_vs_executor": 15.72
+    },
+    "filter_1mb_json_array": {
+      "description": "GET /bench/payload/1mb -> where priority=='critical' && active==true | first 5 | select id, region, score",
+      "ground_truth_rows": 5,
+      "nucage": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 0.86,
+        "p50_ms": 1.08,
+        "p95_ms": 1.68,
+        "mean_ms": 1.18,
+        "max_ms": 1.9,
+        "post_rss_mb": 26.45
+      },
+      "executor": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 35.77,
+        "p50_ms": 38.75,
+        "p95_ms": 47.18,
+        "mean_ms": 39.86,
+        "max_ms": 54.07,
+        "post_rss_mb": 293.39
+      },
+      "speedup_p50_nucage_vs_executor": 35.88,
+      "speedup_p95_nucage_vs_executor": 28.08
+    },
+    "filter_5mb_json_array": {
+      "description": "GET /bench/payload/5mb -> where priority=='critical' && active==true | first 5 | select id, region, score",
+      "ground_truth_rows": 5,
+      "nucage": {
+        "status": "ok",
+        "exact_ground_truth_match": true,
+        "n": 20,
+        "min_ms": 2.28,
+        "p50_ms": 2.77,
+        "p95_ms": 3.65,
+        "mean_ms": 2.86,
+        "max_ms": 3.99,
+        "post_rss_mb": 38.98
+      },
+      "executor": {
+        "status": "error",
+        "error": "Internal tool error [f9cc4613]",
+        "failed_in_ms": 194.14,
+        "runtime_diagnostic": [
+          "Aborted(Assertion failed: list_empty(&rt->gc_obj_list), at: ../../vendor/quickjs/quickjs.c,1998,JS_FreeRuntime)"
+        ],
+        "exact_ground_truth_match": false,
+        "post_rss_mb": 333.53
+      }
+    }
+  }
+}
