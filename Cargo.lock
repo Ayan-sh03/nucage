@@ -2309,6 +2309,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tiktoken-rs",
  "tokio",
  "tracing",
