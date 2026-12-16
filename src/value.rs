@@ -1,10 +1,280 @@
-use nu_protocol::{PipelineData, Record, ShellError, Span, Value};
+use nu_protocol::{ListStream, PipelineData, Record, ShellError, Signals, Span, Value};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value as JsonValue};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::Read as _;
 
 const MAX_JSON_DEPTH: usize = 128;
 const TRUNCATION_HINT: &str = "Output exceeded 32 KiB. Filter with where/select/first.";
+
+/// Zero-DOM `serde::de::DeserializeSeed` that deserializes JSON directly into
+/// `nu_protocol::Value` without constructing an intermediate `serde_json::Value`.
+#[derive(Clone, Copy)]
+pub struct NuValueSeed(pub Span);
+
+impl<'de> DeserializeSeed<'de> for NuValueSeed {
+    type Value = Value;
+
+    #[inline]
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NuValueVisitor(self.0))
+    }
+}
+
+struct NuValueVisitor(Span);
+
+impl<'de> Visitor<'de> for NuValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    #[inline]
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::bool(v, self.0))
+    }
+
+    #[inline]
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::int(v, self.0))
+    }
+
+    #[inline]
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        if let Ok(i) = i64::try_from(v) {
+            Ok(Value::int(i, self.0))
+        } else {
+            Ok(Value::float(v as f64, self.0))
+        }
+    }
+
+    #[inline]
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Value::float(v, self.0))
+    }
+
+    #[inline]
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::string(v.to_owned(), self.0))
+    }
+
+    #[inline]
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::string(v, self.0))
+    }
+
+    #[inline]
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::nothing(self.0))
+    }
+
+    #[inline]
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::nothing(self.0))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut vals = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(elem) = seq.next_element_seed(NuValueSeed(self.0))? {
+            vals.push(elem);
+        }
+        Ok(Value::list(vals, self.0))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut record = Record::with_capacity(map.size_hint().unwrap_or(8));
+        while let Some(key) = map.next_key::<String>()? {
+            let val = map.next_value_seed(NuValueSeed(self.0))?;
+            record.push(key, val);
+        }
+        Ok(Value::record(record, self.0))
+    }
+}
+
+std::thread_local! {
+    static STREAM_SPAN: std::cell::Cell<Span> = const { std::cell::Cell::new(Span::unknown()) };
+}
+
+struct StreamNuValue(Value);
+
+impl<'de> serde::Deserialize<'de> for StreamNuValue {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let span = STREAM_SPAN.with(std::cell::Cell::get);
+        NuValueSeed(span).deserialize(deserializer).map(StreamNuValue)
+    }
+}
+
+/// Deserialize a single JSON value from `slice` directly into `nu_protocol::Value`
+/// via `NuValueSeed`, returning `(value, bytes_consumed)`.
+#[inline]
+fn deserialize_one_nu_value(slice: &[u8], span: Span) -> Result<(Value, usize), serde_json::Error> {
+    STREAM_SPAN.with(|cell| cell.set(span));
+    let mut stream = serde_json::Deserializer::from_slice(slice).into_iter::<StreamNuValue>();
+    match stream.next() {
+        Some(Ok(StreamNuValue(val))) => Ok((val, stream.byte_offset())),
+        Some(Err(err)) => Err(err),
+        None => Err(serde::de::Error::custom("unexpected end of JSON input")),
+    }
+}
+
+#[inline]
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn fallback_string_pipeline(bytes: Vec<u8>, span: Span) -> Result<PipelineData, String> {
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Ok(PipelineData::value(Value::string(text, span), None))
+}
+
+struct JsonArrayNuIter {
+    bytes: Vec<u8>,
+    cursor: usize,
+    span: Span,
+    signals: Signals,
+    first: Option<Value>,
+    done: bool,
+}
+
+impl Iterator for JsonArrayNuIter {
+    type Item = Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.signals.interrupted() {
+            self.done = true;
+            return None;
+        }
+        if let Some(val) = self.first.take() {
+            return Some(val);
+        }
+        if self.done {
+            return None;
+        }
+
+        let pos = skip_ascii_ws(&self.bytes, self.cursor);
+        if pos >= self.bytes.len() || self.bytes[pos] == b']' {
+            self.done = true;
+            return None;
+        }
+
+        let (val, consumed) = match deserialize_one_nu_value(&self.bytes[pos..], self.span) {
+            Ok(pair) => pair,
+            Err(_) => {
+                self.done = true;
+                return None;
+            }
+        };
+
+        let next_pos = skip_ascii_ws(&self.bytes, pos + consumed);
+        if next_pos >= self.bytes.len() {
+            self.done = true;
+        } else if self.bytes[next_pos] == b',' {
+            self.cursor = next_pos + 1;
+        } else {
+            self.done = true;
+        }
+
+        Some(val)
+    }
+}
+
+/// Convert raw response bytes directly into a Nushell `PipelineData` without
+/// ever allocating an intermediate `serde_json::Value` DOM.
+///
+/// - Empty/whitespace-only inputs yield `Value::nothing(span)`.
+/// - Top-level JSON arrays (`[...]`) stream lazily via `PipelineData::list_stream`,
+///   deserializing one element at a time directly via `NuValueSeed` so pipelines
+///   like `| where ... | first 5` stop early without parsing the remaining payload.
+/// - Non-array JSON objects/primitives deserialize directly via `NuValueSeed`.
+/// - Invalid JSON gracefully falls back to `Value::string`.
+pub fn json_bytes_to_pipeline(
+    bytes: Vec<u8>,
+    span: Span,
+    signals: Signals,
+) -> Result<PipelineData, String> {
+    let bom_offset = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let start = skip_ascii_ws(&bytes, bom_offset);
+    if start >= bytes.len() {
+        return Ok(PipelineData::value(Value::nothing(span), None));
+    }
+
+    if bytes[start] == b'[' {
+        let cursor = skip_ascii_ws(&bytes, start + 1);
+        if cursor >= bytes.len() {
+            return fallback_string_pipeline(bytes, span);
+        }
+        if bytes[cursor] == b']' {
+            if skip_ascii_ws(&bytes, cursor + 1) == bytes.len() {
+                return Ok(PipelineData::list_stream(
+                    ListStream::new(std::iter::empty(), span, signals),
+                    None,
+                ));
+            }
+            return fallback_string_pipeline(bytes, span);
+        }
+
+        let Ok((first_val, consumed)) = deserialize_one_nu_value(&bytes[cursor..], span) else {
+            return fallback_string_pipeline(bytes, span);
+        };
+        let next_cursor = skip_ascii_ws(&bytes, cursor + consumed);
+        if next_cursor >= bytes.len() {
+            return fallback_string_pipeline(bytes, span);
+        }
+        let (done, after_sep) = match bytes[next_cursor] {
+            b',' => (false, next_cursor + 1),
+            b']' => {
+                if skip_ascii_ws(&bytes, next_cursor + 1) != bytes.len() {
+                    return fallback_string_pipeline(bytes, span);
+                }
+                (true, bytes.len())
+            }
+            _ => return fallback_string_pipeline(bytes, span),
+        };
+
+        let iter = JsonArrayNuIter {
+            bytes,
+            cursor: after_sep,
+            span,
+            signals: signals.clone(),
+            first: Some(first_val),
+            done,
+        };
+        return Ok(PipelineData::list_stream(
+            ListStream::new(iter, span, signals),
+            None,
+        ));
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(&bytes[start..]);
+    match NuValueSeed(span).deserialize(&mut de) {
+        Ok(val) if de.end().is_ok() => Ok(PipelineData::value(val, None)),
+        _ => fallback_string_pipeline(bytes, span),
+    }
+}
 
 /// Convert a borrowed `serde_json::Value` into a `nu_protocol::Value`.
 ///
@@ -549,4 +819,169 @@ pub fn build_truncation_envelope(
     env.insert("preview".into(), JsonValue::String(preview.to_string()));
 
     (json, JsonValue::Object(env))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn nu_value_seed_direct_deserialization_all_types() {
+        let raw = r#"{
+            "int": -42,
+            "uint": 100,
+            "big_u64": 18446744073709551615,
+            "float": 3.5,
+            "bool_t": true,
+            "bool_f": false,
+            "null_v": null,
+            "str": "hello \"world\"\nline2",
+            "arr": [1, "two", {"nested": true}],
+            "empty_obj": {},
+            "empty_arr": []
+        }"#;
+        let span = Span::unknown();
+        let mut de = serde_json::Deserializer::from_str(raw);
+        let val = NuValueSeed(span).deserialize(&mut de).unwrap();
+        de.end().unwrap();
+
+        let rec = val.as_record().unwrap();
+        assert_eq!(rec.get("int").unwrap().as_int().unwrap(), -42);
+        assert_eq!(rec.get("uint").unwrap().as_int().unwrap(), 100);
+        assert!(matches!(rec.get("big_u64").unwrap(), Value::Float { .. }));
+        assert_eq!(rec.get("float").unwrap().as_float().unwrap(), 3.5);
+        assert!(rec.get("bool_t").unwrap().as_bool().unwrap());
+        assert!(!rec.get("bool_f").unwrap().as_bool().unwrap());
+        assert!(rec.get("null_v").unwrap().is_nothing());
+        assert_eq!(
+            rec.get("str").unwrap().as_str().unwrap(),
+            "hello \"world\"\nline2"
+        );
+        let arr = rec.get("arr").unwrap().as_list().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0].as_int().unwrap(), 1);
+        assert_eq!(arr[1].as_str().unwrap(), "two");
+        assert!(arr[2]
+            .as_record()
+            .unwrap()
+            .get("nested")
+            .unwrap()
+            .as_bool()
+            .unwrap());
+        assert!(rec.get("empty_obj").unwrap().as_record().unwrap().is_empty());
+        assert!(rec.get("empty_arr").unwrap().as_list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_bytes_to_pipeline_lazy_array_early_exit() {
+        // Construct a JSON array with valid prefix items followed by intentionally invalid JSON.
+        // True lazy streaming stops after taking 5 items and NEVER parses the tail!
+        let mut payload = String::from("[");
+        for i in 0..10 {
+            if i > 0 {
+                payload.push(',');
+            }
+            let _ = write!(payload, r#"{{"id":{i},"ok":true}}"#);
+        }
+        payload.push_str(", THIS_IS_NOT_VALID_JSON_AND_MUST_NEVER_BE_PARSED ]");
+
+        let pipeline =
+            json_bytes_to_pipeline(payload.into_bytes(), Span::unknown(), Signals::empty())
+                .unwrap();
+
+        let PipelineData::ListStream(stream, _) = pipeline else {
+            panic!("expected lazy ListStream for JSON array");
+        };
+        let first_five: Vec<Value> = stream.into_iter().take(5).collect();
+        assert_eq!(first_five.len(), 5);
+        for (idx, item) in first_five.iter().enumerate() {
+            let rec = item.as_record().unwrap();
+            assert_eq!(rec.get("id").unwrap().as_int().unwrap(), idx as i64);
+            assert!(rec.get("ok").unwrap().as_bool().unwrap());
+        }
+    }
+
+    #[test]
+    fn json_bytes_to_pipeline_edge_cases_and_signals() {
+        let span = Span::unknown();
+
+        // Empty / whitespace -> Nothing
+        let p_empty =
+            json_bytes_to_pipeline(b"   \n\t ".to_vec(), span, Signals::empty()).unwrap();
+        let PipelineData::Value(v_empty, _) = p_empty else {
+            panic!("expected Value::Nothing");
+        };
+        assert!(v_empty.is_nothing());
+
+        // Empty array `[]` -> empty ListStream
+        let p_empty_arr =
+            json_bytes_to_pipeline(b"  [  ]  ".to_vec(), span, Signals::empty()).unwrap();
+        let PipelineData::ListStream(s_empty, _) = p_empty_arr else {
+            panic!("expected ListStream for []");
+        };
+        assert_eq!(s_empty.into_iter().count(), 0);
+
+        // Single-element array `[42]`
+        let p_single = json_bytes_to_pipeline(b"[42]".to_vec(), span, Signals::empty()).unwrap();
+        let PipelineData::ListStream(s_single, _) = p_single else {
+            panic!("expected ListStream for [42]");
+        };
+        let vals: Vec<Value> = s_single.into_iter().collect();
+        assert_eq!(vals.len(), 1);
+        assert_eq!(vals[0].as_int().unwrap(), 42);
+
+        // Mixed primitive array verifies exact byte_offset across all JSON scalar/container types
+        let mixed = br#" [ 1 , -2 , 3.25 , true , false , null , "a\"b" , [9, 8] , {"k":"v"} ] "#;
+        let p_mixed = json_bytes_to_pipeline(mixed.to_vec(), span, Signals::empty()).unwrap();
+        let PipelineData::ListStream(s_mixed, _) = p_mixed else {
+            panic!("expected ListStream");
+        };
+        let mvals: Vec<Value> = s_mixed.into_iter().collect();
+        assert_eq!(mvals.len(), 9);
+        assert_eq!(mvals[0].as_int().unwrap(), 1);
+        assert_eq!(mvals[1].as_int().unwrap(), -2);
+        assert_eq!(mvals[2].as_float().unwrap(), 3.25);
+        assert!(mvals[3].as_bool().unwrap());
+        assert!(!mvals[4].as_bool().unwrap());
+        assert!(mvals[5].is_nothing());
+        assert_eq!(mvals[6].as_str().unwrap(), "a\"b");
+        assert_eq!(mvals[7].as_list().unwrap().len(), 2);
+        assert_eq!(
+            mvals[8].as_record().unwrap().get("k").unwrap().as_str().unwrap(),
+            "v"
+        );
+
+        // Non-JSON text starting with `[` or `{` or digits falls back gracefully to String
+        for raw in [
+            "[INFO] server started",
+            "[true story]",
+            "[] trailing",
+            "{broken",
+            "123 abc",
+            "plain text",
+        ] {
+            let p = json_bytes_to_pipeline(raw.as_bytes().to_vec(), span, Signals::empty())
+                .unwrap();
+            let PipelineData::Value(v, _) = p else {
+                panic!("expected Value::String fallback for `{raw}`");
+            };
+            assert_eq!(v.as_str().unwrap(), raw);
+        }
+
+        // Interrupted signal stops lazy array iteration immediately
+        let flag = Arc::new(AtomicBool::new(false));
+        let signals = Signals::new(Arc::clone(&flag));
+        let p_sig =
+            json_bytes_to_pipeline(b"[1, 2, 3, 4, 5]".to_vec(), span, signals).unwrap();
+        let PipelineData::ListStream(s_sig, _) = p_sig else {
+            panic!("expected ListStream");
+        };
+        let mut iter = s_sig.into_iter();
+        assert_eq!(iter.next().unwrap().as_int().unwrap(), 1);
+        assert_eq!(iter.next().unwrap().as_int().unwrap(), 2);
+        flag.store(true, Ordering::Relaxed);
+        assert!(iter.next().is_none());
+    }
 }
