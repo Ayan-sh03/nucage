@@ -46,9 +46,15 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP servers.
+        /// JSON config with real upstream MCP/OpenAPI servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
+        /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
+        #[arg(long = "openapi", value_name = "SPEC")]
+        openapi: Vec<String>,
+        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Show the upstream tool catalog, optionally filtered by query.
     Tools {
@@ -57,9 +63,15 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP servers.
+        /// JSON config with real upstream MCP/OpenAPI servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
+        /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
+        #[arg(long = "openapi", value_name = "SPEC")]
+        openapi: Vec<String>,
+        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Serve the tools over MCP stdio.
     Mcp {
@@ -69,9 +81,15 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP servers.
+        /// JSON config with real upstream MCP/OpenAPI servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
+        /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
+        #[arg(long = "openapi", value_name = "SPEC")]
+        openapi: Vec<String>,
+        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Run the benchmark with OpenCode as the agent (real LLM + real MCP).
     AgentBench {
@@ -205,6 +223,8 @@ fn main() -> Result<()> {
             file,
             suite,
             upstreams,
+            openapi,
+            allow_writes,
         } => {
             let script = match (script, file) {
                 (Some(s), _) => s,
@@ -219,7 +239,12 @@ fn main() -> Result<()> {
             };
 
             let suite = Suite::parse(&suite)?;
-            let (registry, catalog) = ToolRegistry::load_for_suite(suite, upstreams.as_deref())?;
+            let (registry, catalog) = ToolRegistry::load_with_sources(
+                upstreams.as_deref(),
+                &openapi,
+                !allow_writes,
+                suite,
+            )?;
             let sandbox = Sandbox::new(Arc::new(registry), catalog)?;
             let exec_res = sandbox.execute(&script);
             drop(sandbox);
@@ -235,9 +260,16 @@ fn main() -> Result<()> {
             query,
             suite,
             upstreams,
+            openapi,
+            allow_writes,
         } => {
             let suite = Suite::parse(&suite)?;
-            let (_registry, catalog) = ToolRegistry::load_for_suite(suite, upstreams.as_deref())?;
+            let (_registry, catalog) = ToolRegistry::load_with_sources(
+                upstreams.as_deref(),
+                &openapi,
+                !allow_writes,
+                suite,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&search_catalog(&catalog, &query, false))?
@@ -247,12 +279,16 @@ fn main() -> Result<()> {
             mode,
             suite,
             upstreams,
+            openapi,
+            allow_writes,
         } => {
             let suite = Suite::parse(&suite)?;
-            nucage::mcp::serve_suite(
+            nucage::mcp::serve_with_sources(
                 nucage::mcp::McpMode::parse(&mode)?,
                 suite,
                 upstreams.as_deref(),
+                &openapi,
+                !allow_writes,
             )?;
         }
         Cmd::AgentBench {

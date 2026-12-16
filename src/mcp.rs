@@ -35,7 +35,20 @@ pub fn serve(mode: McpMode, upstreams: Option<&std::path::Path>) -> Result<()> {
 
 /// Start the rmcp server on stdio for a specific benchmark suite.
 pub fn serve_suite(mode: McpMode, suite: Suite, upstreams: Option<&std::path::Path>) -> Result<()> {
-    let (registry, catalog) = ToolRegistry::load_for_suite(suite, upstreams)?;
+    serve_with_sources(mode, suite, upstreams, &[], true)
+}
+
+/// Start the rmcp server on stdio from optional upstreams config, optional OpenAPI
+/// spec paths/URLs, or a named mock benchmark suite.
+pub fn serve_with_sources(
+    mode: McpMode,
+    suite: Suite,
+    upstreams: Option<&std::path::Path>,
+    openapi_specs: &[String],
+    read_only: bool,
+) -> Result<()> {
+    let (registry, catalog) =
+        ToolRegistry::load_with_sources(upstreams, openapi_specs, read_only, suite)?;
     let sandbox = Arc::new(Sandbox::new(Arc::new(registry), catalog.clone())?);
     let cached_tools = Arc::new(tool_defs(mode, &catalog));
     let handler = NucageServer {
