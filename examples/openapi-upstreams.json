@@ -1,0 +1,24 @@
+{
+  "servers": {
+    "petstore": {
+      "type": "openapi",
+      "spec": "https://petstore3.swagger.io/api/v3/openapi.json",
+      "read_only": true,
+      "include_tags": ["pet", "store"],
+      "headers": {
+        "Authorization": "Bearer ${PETSTORE_API_KEY}"
+      }
+    },
+    "github": {
+      "type": "openapi",
+      "spec": "./specs/github-openapi.yaml",
+      "base_url": "https://api.github.com",
+      "allow_methods": ["GET", "POST"],
+      "include_paths": ["/repos/*", "/users/*"],
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_TOKEN}",
+        "X-GitHub-Api-Version": "2022-11-28"
+      }
+    }
+  }
+}
