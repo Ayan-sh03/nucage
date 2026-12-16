@@ -536,6 +536,35 @@ impl ToolRegistry {
         Ok(Self::from_upstreams(upstreams))
     }
 
+    /// Build an `UpstreamConfig` from optional upstream config file and/or
+    /// OpenAPI spec paths/URLs, applying the `--allow-writes` (`!read_only`)
+    /// override to both OpenAPI and REST servers. Returns `Ok(None)` when
+    /// neither source is provided.
+    pub fn load_upstream_config(
+        upstreams: Option<&Path>,
+        openapi_specs: &[String],
+        read_only: bool,
+    ) -> Result<Option<crate::upstream::UpstreamConfig>> {
+        if upstreams.is_none() && openapi_specs.is_empty() {
+            return Ok(None);
+        }
+        let mut config = match upstreams {
+            Some(path) => crate::upstream::read_config(path)?,
+            None => crate::upstream::UpstreamConfig::default(),
+        };
+        if !read_only {
+            for server in config.servers.values_mut() {
+                match server {
+                    crate::upstream::ServerConfig::OpenApi(cfg) => cfg.read_only = false,
+                    crate::upstream::ServerConfig::Rest(cfg) => cfg.read_only = false,
+                    _ => {}
+                }
+            }
+        }
+        config.merge_openapi_specs(openapi_specs, read_only);
+        Ok(Some(config))
+    }
+
     /// Load from optional upstream config file and/or OpenAPI spec paths/URLs, or
     /// fall back to the named mock benchmark suite when neither is provided.
     ///
@@ -547,21 +576,9 @@ impl ToolRegistry {
         read_only: bool,
         suite: Suite,
     ) -> Result<(Self, Catalog)> {
-        if upstreams.is_none() && openapi_specs.is_empty() {
+        let Some(config) = Self::load_upstream_config(upstreams, openapi_specs, read_only)? else {
             return Self::load_for_suite(suite, None);
-        }
-        let mut config = match upstreams {
-            Some(path) => crate::upstream::read_config(path)?,
-            None => crate::upstream::UpstreamConfig::default(),
         };
-        if !read_only {
-            for server in config.servers.values_mut() {
-                if let crate::upstream::ServerConfig::OpenApi(cfg) = server {
-                    cfg.read_only = false;
-                }
-            }
-        }
-        config.merge_openapi_specs(openapi_specs, read_only);
         let connected = crate::upstream::Upstreams::connect_config(config)?;
         Ok(Self::from_upstreams(connected))
     }
@@ -2746,12 +2763,13 @@ pub fn load_tasks_for_suite(suite: Suite) -> Result<Vec<Task>> {
 /// Concise cheat sheet covering the sandboxed Nushell subset.
 pub const NU_CHEAT_SHEET: &str = "\
 Quote strings (\"acme/api\"); lists [\"a\" \"b\"], records {a: 1}, let x = (...), pipe | ($in).
-Batch: [\"a\" \"b\"] | each {|r| ...} | flatten (or par-each).
+Batch: use par-each for independent API calls (default 10s timeout); each {|r| ...} | flatten.
 Verbs: where, select, get, reject, sort-by -r, first/last/take/skip, group-by, items, uniq-by, reduce, join, math, str, into, length.
-where: use bare column names (where draft == false) or a closure (where {|r| $r.x > 1}); never use $in inside where.
-Multi-key sort-by: chain column names (sort-by name | sort-by count --reverse); never pass a closure to sort-by.
-Always filter, aggregate, and select only the needed fields inside Nushell; never return raw unfiltered lists.
-Return final value; no OS commands.";
+where: bare column names (where draft == false) or closure (where {|r| $r.x > 1}); never $in inside where.
+Guards: if ($x | is-empty) { 0 } else { $x | math sum }; optional missing fields: $r.col? | default 0.
+Flags: camelCase query params map to --kebab-case (e.g. numericFilters -> --numeric-filters).
+Multi-key sort-by: chain columns (sort-by name | sort-by count --reverse); no closures.
+Filter, aggregate, and select only needed fields in Nu; return final value; no OS commands.";
 
 /// Shared description for the `search_tools` meta-tool.
 pub const SEARCH_TOOLS_DESCRIPTION: &str =

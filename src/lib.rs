@@ -12,8 +12,13 @@ pub use data::{
     execute_nu_description, load_tasks, load_tasks_for_suite, search_catalog, Catalog, Suite,
     Task, ToolRegistry, SEARCH_TOOLS_DESCRIPTION,
 };
-pub use openapi::OpenApiConfig;
-pub use sandbox::{Sandbox, SandboxStats, MAX_OUTPUT_BYTES, MAX_SCRIPT_BYTES, TIMEOUT};
+pub use openapi::{
+    FlagMapping, HostHttpClient, OpenApiConfig, RestConfig, SpecValidationReport, ValidationIssue,
+};
+pub use sandbox::{
+    ExecAudit, ExecOptions, ExecOutcome, Sandbox, SandboxStats, MAX_OUTPUT_BYTES,
+    MAX_SCRIPT_BYTES, TIMEOUT,
+};
 pub use upstream::{
     ServerConfig as UpstreamServerConfig, UpstreamConfig, Upstreams, MAX_UPSTREAM_BYTES,
 };

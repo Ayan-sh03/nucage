@@ -1,9 +1,16 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use nucage::{search_catalog, Sandbox, Suite, ToolRegistry};
+use nucage::data::{ToolDef, ToolParam};
+use nucage::{
+    search_catalog, Catalog, ExecOptions, Sandbox, SpecValidationReport, Suite, ToolRegistry,
+    MAX_UPSTREAM_BYTES,
+};
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -46,15 +53,30 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP/OpenAPI servers.
+        /// JSON config with real upstream MCP/OpenAPI/REST servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
-        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
+        /// Execution timeout in seconds (falls back to NUCAGE_TIMEOUT_SECS, then default 10s).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Preload host data into read-only `$inputs.<name>` (`name=@path` or `name=value`, repeatable).
+        #[arg(long = "input", value_name = "SPEC")]
+        inputs: Vec<String>,
+        /// Allow read-only `http get` to this hostname (repeatable; disabled by default).
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_hosts: Vec<String>,
+        /// Allow private/loopback network targets for `--allow-host` `http get`.
+        #[arg(long)]
+        allow_private_net: bool,
+        /// Print compact JSON execution audit summary to stderr while keeping stdout pure JSON.
+        #[arg(long)]
+        audit: bool,
     },
     /// Show the upstream tool catalog, optionally filtered by query.
     Tools {
@@ -63,15 +85,21 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP/OpenAPI servers.
+        /// JSON config with real upstream MCP/OpenAPI/REST servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
-        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
+        /// Validate `--upstreams` / `--openapi` specs and print a structured JSON report.
+        #[arg(long, conflicts_with = "example")]
+        validate: bool,
+        /// Print a ready-to-run Nushell pipeline example using the loaded catalog.
+        #[arg(long, conflicts_with = "validate")]
+        example: bool,
     },
     /// Serve the tools over MCP stdio.
     Mcp {
@@ -81,15 +109,24 @@ enum Cmd {
         /// Benchmark suite dataset: `default` or `real`.
         #[arg(long, default_value = "default")]
         suite: String,
-        /// JSON config with real upstream MCP/OpenAPI servers.
+        /// JSON config with real upstream MCP/OpenAPI/REST servers.
         #[arg(long)]
         upstreams: Option<PathBuf>,
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
-        /// Allow mutating OpenAPI methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
+        /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
+        /// Execution timeout in seconds (falls back to NUCAGE_TIMEOUT_SECS, then default 10s).
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// Allow read-only `http get` to this hostname (repeatable; disabled by default).
+        #[arg(long = "allow-host", value_name = "HOST")]
+        allow_hosts: Vec<String>,
+        /// Allow private/loopback network targets for `--allow-host` `http get`.
+        #[arg(long)]
+        allow_private_net: bool,
     },
     /// Run the benchmark with OpenCode as the agent (real LLM + real MCP).
     AgentBench {
@@ -113,6 +150,7 @@ fn main() -> Result<()> {
     let default_filter = match cli.cmd {
         Cmd::Bench { .. } => "nucage=warn",
         Cmd::Chaos { .. } => "nucage=error",
+        Cmd::Exec { audit: true, .. } => "nucage=warn",
         _ => "nucage=info",
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -225,19 +263,25 @@ fn main() -> Result<()> {
             upstreams,
             openapi,
             allow_writes,
+            timeout_secs,
+            inputs,
+            allow_hosts,
+            allow_private_net,
+            audit,
         } => {
             let script = match (script, file) {
                 (Some(s), _) => s,
                 (None, Some(path)) => fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?,
                 (None, None) => {
-                    use std::io::Read;
                     let mut s = String::new();
                     std::io::stdin().read_to_string(&mut s)?;
                     s
                 }
             };
 
+            let timeout = resolve_timeout(timeout_secs)?;
+            let parsed_inputs = parse_input_specs(&inputs)?;
             let suite = Suite::parse(&suite)?;
             let (registry, catalog) = ToolRegistry::load_with_sources(
                 upstreams.as_deref(),
@@ -245,11 +289,28 @@ fn main() -> Result<()> {
                 !allow_writes,
                 suite,
             )?;
-            let sandbox = Sandbox::new(Arc::new(registry), catalog)?;
-            let exec_res = sandbox.execute(&script);
+            let sandbox = Sandbox::with_allowed_hosts(
+                Arc::new(registry),
+                catalog,
+                allow_hosts,
+                allow_private_net,
+                timeout,
+            )?;
+            let exec_res = sandbox.execute_with_options(
+                &script,
+                ExecOptions {
+                    timeout: Some(timeout),
+                    inputs: parsed_inputs,
+                },
+            );
             drop(sandbox);
             match exec_res {
-                Ok(out) => println!("{}", out.json),
+                Ok(out) => {
+                    println!("{}", out.json);
+                    if audit {
+                        eprintln!("{}", serde_json::to_string(&out.audit)?);
+                    }
+                }
                 Err(e) => {
                     eprintln!("error: {e}");
                     std::process::exit(1);
@@ -262,18 +323,47 @@ fn main() -> Result<()> {
             upstreams,
             openapi,
             allow_writes,
+            validate,
+            example,
         } => {
             let suite = Suite::parse(&suite)?;
+            if validate {
+                let report = match ToolRegistry::load_upstream_config(
+                    upstreams.as_deref(),
+                    &openapi,
+                    !allow_writes,
+                )? {
+                    Some(config) => nucage::Upstreams::validate_config(&config),
+                    None => {
+                        let catalog = Catalog::load(Catalog::path_for_suite(suite))?;
+                        SpecValidationReport {
+                            valid: true,
+                            servers_checked: 0,
+                            total_tools: catalog.tools.len(),
+                            filtered_write_ops: 0,
+                            camel_case_flags: Vec::new(),
+                            issues: Vec::new(),
+                        }
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                return Ok(());
+            }
+
             let (_registry, catalog) = ToolRegistry::load_with_sources(
                 upstreams.as_deref(),
                 &openapi,
                 !allow_writes,
                 suite,
             )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&search_catalog(&catalog, &query, false))?
-            );
+            if example {
+                println!("{}", generate_example_pipeline(&catalog, &query));
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&search_catalog(&catalog, &query, false))?
+                );
+            }
         }
         Cmd::Mcp {
             mode,
@@ -281,14 +371,28 @@ fn main() -> Result<()> {
             upstreams,
             openapi,
             allow_writes,
+            timeout_secs,
+            allow_hosts,
+            allow_private_net,
         } => {
             let suite = Suite::parse(&suite)?;
-            nucage::mcp::serve_with_sources(
+            let timeout = timeout_secs
+                .map(|s| {
+                    anyhow::ensure!(s > 0, "--timeout-secs must be at least 1");
+                    Ok(Duration::from_secs(s))
+                })
+                .transpose()?;
+            nucage::mcp::serve_with_options(
                 nucage::mcp::McpMode::parse(&mode)?,
                 suite,
                 upstreams.as_deref(),
                 &openapi,
                 !allow_writes,
+                nucage::mcp::McpOptions {
+                    timeout,
+                    allow_hosts,
+                    allow_private_net,
+                },
             )?;
         }
         Cmd::AgentBench {
@@ -614,5 +718,487 @@ fn print_chaos_summary(report: &nucage::bench::ChaosReport) {
         if let Some(err) = &sc.error {
             println!("    ERROR: {err}");
         }
+    }
+}
+
+fn resolve_timeout(timeout_secs: Option<u64>) -> Result<Duration> {
+    match timeout_secs {
+        Some(0) => anyhow::bail!("--timeout-secs must be at least 1"),
+        Some(secs) => Ok(Duration::from_secs(secs)),
+        None => Ok(Sandbox::default_timeout()),
+    }
+}
+
+fn parse_input_specs(specs: &[String]) -> Result<Option<JsonValue>> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let mut map = JsonMap::with_capacity(specs.len());
+    for spec in specs {
+        let Some((name, raw_val)) = spec.split_once('=') else {
+            anyhow::bail!("invalid --input `{spec}`: expected `name=value` or `name=@path`");
+        };
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_name {
+            anyhow::bail!(
+                "invalid --input name `{name}`: must be non-empty ASCII alphanumeric, `_`, or `-`"
+            );
+        }
+        let val = if let Some(path_str) = raw_val.strip_prefix('@') {
+            if path_str.is_empty() {
+                anyhow::bail!("invalid --input `{spec}`: missing file path after `@`");
+            }
+            load_input_file(name, Path::new(path_str))?
+        } else {
+            parse_inline_input_value(raw_val)
+        };
+        map.insert(name.to_string(), val);
+    }
+    Ok(Some(JsonValue::Object(map)))
+}
+
+fn parse_inline_input_value(raw: &str) -> JsonValue {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<JsonValue>(trimmed) {
+            return parsed;
+        }
+    }
+    JsonValue::String(raw.to_string())
+}
+
+fn load_input_file(name: &str, path: &Path) -> Result<JsonValue> {
+    let bytes = read_bounded_file(path, MAX_UPSTREAM_BYTES)
+        .with_context(|| format!("loading --input `{name}` from {}", path.display()))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("json") => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing JSON --input `{name}` from {}", path.display())),
+        Some("yaml" | "yml") => serde_yaml::from_slice(&bytes)
+            .with_context(|| format!("parsing YAML --input `{name}` from {}", path.display())),
+        Some("csv") => parse_csv_bytes(&bytes)
+            .with_context(|| format!("parsing CSV --input `{name}` from {}", path.display())),
+        _ => {
+            let text = String::from_utf8(bytes).with_context(|| {
+                format!(
+                    "--input `{name}` from {} is not valid UTF-8",
+                    path.display()
+                )
+            })?;
+            Ok(JsonValue::String(text))
+        }
+    }
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > max_bytes as u64 {
+            anyhow::bail!(
+                "file {} exceeds maximum size of {} bytes ({} bytes)",
+                path.display(),
+                max_bytes,
+                meta.len()
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if buf.len() > max_bytes {
+        anyhow::bail!(
+            "file {} exceeds maximum size of {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+/// RFC-4180-compatible CSV parser returning a JSON array of row objects keyed
+/// by the header row. Handles quoted fields containing commas, newlines, and
+/// doubled `""` quotes, CRLF/LF line endings, and optional UTF-8 BOM.
+fn parse_csv_bytes(bytes: &[u8]) -> Result<JsonValue> {
+    let raw = std::str::from_utf8(bytes).context("CSV is not valid UTF-8")?;
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => {
+                    in_quotes = true;
+                }
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                other => field.push(other),
+            }
+        }
+    }
+
+    if in_quotes {
+        anyhow::bail!("unterminated quoted CSV field");
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+
+    if rows.len() <= 1 {
+        return Ok(JsonValue::Array(Vec::new()));
+    }
+
+    let headers = &rows[0];
+    let mut out = Vec::with_capacity(rows.len() - 1);
+    for data_row in &rows[1..] {
+        if data_row.len() == 1 && data_row[0].is_empty() && headers.len() > 1 {
+            continue;
+        }
+        let mut obj = JsonMap::with_capacity(headers.len());
+        for (idx, header) in headers.iter().enumerate() {
+            let cell = data_row.get(idx).cloned().unwrap_or_default();
+            obj.insert(header.clone(), JsonValue::String(cell));
+        }
+        out.push(JsonValue::Object(obj));
+    }
+    Ok(JsonValue::Array(out))
+}
+
+fn generate_example_pipeline(catalog: &Catalog, query: &str) -> String {
+    if catalog.tools.is_empty() {
+        return "# No tools loaded in catalog.\n[]".to_string();
+    }
+
+    let query_lower = query.trim().to_ascii_lowercase();
+    let matching: Vec<&ToolDef> = if query_lower.is_empty() {
+        catalog.tools.iter().collect()
+    } else {
+        let filtered: Vec<&ToolDef> = catalog
+            .tools
+            .iter()
+            .filter(|t| {
+                t.command.to_ascii_lowercase().contains(&query_lower)
+                    || t.op.to_ascii_lowercase().contains(&query_lower)
+                    || t.description.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+        if filtered.is_empty() {
+            catalog.tools.iter().collect()
+        } else {
+            filtered
+        }
+    };
+
+    let read_only: Vec<&ToolDef> = matching.iter().copied().filter(|t| !t.mutating).collect();
+    let pool = if read_only.is_empty() {
+        &matching
+    } else {
+        &read_only
+    };
+
+    // Prefer a tool with parameters (especially a string parameter for par-each fan-out).
+    let primary = pool
+        .iter()
+        .copied()
+        .find(|t| t.params.iter().any(|p| p.required && is_string_kind(&p.kind)))
+        .or_else(|| {
+            pool.iter()
+                .copied()
+                .find(|t| t.params.iter().any(|p| is_string_kind(&p.kind)))
+        })
+        .or_else(|| pool.iter().copied().find(|t| !t.params.is_empty()))
+        .unwrap_or(pool[0]);
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "# Ready-to-run Nushell example ({} tool(s) loaded)",
+        catalog.tools.len()
+    ));
+
+    // Surface any camelCase -> --kebab-case mappings on the chosen tool (or catalog).
+    let mut flag_notes: Vec<String> = primary
+        .params
+        .iter()
+        .filter(|p| !p.arg_name.is_empty() && p.arg_name != p.name)
+        .map(|p| format!("{} -> --{}", p.arg_name, p.name))
+        .collect();
+    if flag_notes.is_empty() {
+        for tool in pool.iter().take(20) {
+            for p in &tool.params {
+                if !p.arg_name.is_empty() && p.arg_name != p.name {
+                    flag_notes.push(format!("{} -> --{}", p.arg_name, p.name));
+                    if flag_notes.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if flag_notes.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if !flag_notes.is_empty() {
+        lines.push(format!("# Flag mappings: {}", flag_notes.join(", ")));
+    }
+
+    // Choose a parameter to fan out with `par-each`.
+    let fanout_param = primary
+        .params
+        .iter()
+        .find(|p| p.required && is_string_kind(&p.kind))
+        .or_else(|| primary.params.iter().find(|p| is_string_kind(&p.kind)))
+        .or_else(|| primary.params.iter().find(|p| p.required));
+
+    let mut call_parts = vec![primary.command.clone()];
+    let mut selected_flag_names = std::collections::HashSet::new();
+
+    if let Some(fp) = fanout_param {
+        call_parts.push(format!("--{} $item", fp.name));
+        selected_flag_names.insert(fp.name.as_str());
+    }
+
+    for p in &primary.params {
+        if selected_flag_names.contains(p.name.as_str()) {
+            continue;
+        }
+        let include_optional = !p.required
+            && (is_limit_param(&p.name) || (!p.arg_name.is_empty() && p.arg_name != p.name));
+        if p.required || include_optional {
+            call_parts.push(format!("--{} {}", p.name, sample_param_literal(p)));
+            selected_flag_names.insert(p.name.as_str());
+        }
+    }
+
+    let cmd_expr = call_parts.join(" ");
+    let seed_list = match fanout_param {
+        Some(fp) => sample_fanout_list(fp),
+        None => "[1 2]".to_string(),
+    };
+    let closure_param = if fanout_param.is_some() { "item" } else { "_" };
+
+    lines.push(seed_list);
+    lines.push(format!("| par-each {{|{closure_param}| {cmd_expr} }}"));
+    lines.push("| flatten".to_string());
+    lines.push("| where {|row| ($row | is-not-empty) }".to_string());
+    lines.push("| first 5".to_string());
+    lines.join("\n")
+}
+
+fn is_string_kind(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "int" | "integer" | "float" | "number" | "bool" | "boolean" | "any"
+    )
+}
+
+fn is_limit_param(name: &str) -> bool {
+    matches!(
+        name,
+        "limit" | "per-page" | "hits-per-page" | "page-size" | "max-results"
+    )
+}
+
+fn sample_param_literal(param: &ToolParam) -> String {
+    match param.kind.as_str() {
+        "int" | "integer" => {
+            if is_limit_param(&param.name) {
+                "5".to_string()
+            } else {
+                "1".to_string()
+            }
+        }
+        "float" | "number" => "1.0".to_string(),
+        "bool" | "boolean" => "true".to_string(),
+        _ => match param.name.as_str() {
+            "repo" => "\"acme/api\"".to_string(),
+            "owner" => "\"acme\"".to_string(),
+            "state" => "\"open\"".to_string(),
+            "tags" => "\"story\"".to_string(),
+            "query" | "q" => "\"rust\"".to_string(),
+            "numeric-filters" => "\"points>10\"".to_string(),
+            _ => format!("\"{}\"", param.name),
+        },
+    }
+}
+
+fn sample_fanout_list(param: &ToolParam) -> String {
+    match param.kind.as_str() {
+        "int" | "integer" => "[1 2]".to_string(),
+        "float" | "number" => "[1.0 2.0]".to_string(),
+        "bool" | "boolean" => "[true false]".to_string(),
+        _ => match param.name.as_str() {
+            "repo" => "[\"acme/api\" \"acme/web\"]".to_string(),
+            "owner" => "[\"rust-lang\" \"nushell\"]".to_string(),
+            "state" => "[\"open\" \"closed\"]".to_string(),
+            "query" | "q" => "[\"rust\" \"nushell\"]".to_string(),
+            _ => "[\"alpha\" \"beta\"]".to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp(ext: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "nucage_cli_test_{}_{}.{}",
+            std::process::id(),
+            nanos,
+            ext
+        ))
+    }
+
+    #[test]
+    fn csv_parser_handles_quotes_commas_newlines_and_bom() {
+        let csv = "\u{feff}name,role,note\r\n\"Alice, A.\",\"eng\",\"says \"\"hi\"\"\"\r\nBob,pm,\"line1\nline2\"\r\n";
+        let parsed = parse_csv_bytes(csv.as_bytes()).unwrap();
+        assert_eq!(
+            parsed,
+            json!([
+                {"name": "Alice, A.", "role": "eng", "note": "says \"hi\""},
+                {"name": "Bob", "role": "pm", "note": "line1\nline2"}
+            ])
+        );
+    }
+
+    #[test]
+    fn csv_parser_handles_empty_and_header_only() {
+        assert_eq!(parse_csv_bytes(b"").unwrap(), json!([]));
+        assert_eq!(parse_csv_bytes(b"a,b\n").unwrap(), json!([]));
+        assert_eq!(
+            parse_csv_bytes(b"a,b\n1,").unwrap(),
+            json!([{"a": "1", "b": ""}])
+        );
+    }
+
+    #[test]
+    fn parse_input_specs_handles_files_and_inline_values() {
+        let json_path = unique_tmp("json");
+        let yaml_path = unique_tmp("yaml");
+        let csv_path = unique_tmp("csv");
+        let txt_path = unique_tmp("txt");
+
+        fs::write(&json_path, r#"{"count": 42}"#).unwrap();
+        fs::write(&yaml_path, "env: prod\nreplicas: 3\n").unwrap();
+        fs::write(&csv_path, "k,v\na,1\nb,2\n").unwrap();
+        fs::write(&txt_path, "hello world").unwrap();
+
+        let specs = vec![
+            format!("report=@{}", json_path.display()),
+            format!("cfg=@{}", yaml_path.display()),
+            format!("rows=@{}", csv_path.display()),
+            format!("note=@{}", txt_path.display()),
+            "tag=v1".to_string(),
+            "inline_obj={\"ok\":true}".to_string(),
+            "inline_arr=[1,2,3]".to_string(),
+        ];
+
+        let parsed = parse_input_specs(&specs).unwrap().unwrap();
+        assert_eq!(parsed["report"], json!({"count": 42}));
+        assert_eq!(parsed["cfg"], json!({"env": "prod", "replicas": 3}));
+        assert_eq!(parsed["rows"], json!([{"k": "a", "v": "1"}, {"k": "b", "v": "2"}]));
+        assert_eq!(parsed["note"], json!("hello world"));
+        assert_eq!(parsed["tag"], json!("v1"));
+        assert_eq!(parsed["inline_obj"], json!({"ok": true}));
+        assert_eq!(parsed["inline_arr"], json!([1, 2, 3]));
+
+        let _ = fs::remove_file(json_path);
+        let _ = fs::remove_file(yaml_path);
+        let _ = fs::remove_file(csv_path);
+        let _ = fs::remove_file(txt_path);
+    }
+
+    #[test]
+    fn parse_input_specs_rejects_invalid_names_and_oversized_files() {
+        assert!(parse_input_specs(&["=abc".to_string()]).is_err());
+        assert!(parse_input_specs(&["bad name=abc".to_string()]).is_err());
+        assert!(parse_input_specs(&["no_equals".to_string()]).is_err());
+        assert!(parse_input_specs(&["empty=@".to_string()]).is_err());
+
+        let small_path = unique_tmp("txt");
+        fs::write(&small_path, vec![b'x'; 64]).unwrap();
+        assert!(read_bounded_file(&small_path, 32).is_err());
+        assert!(read_bounded_file(&small_path, 64).is_ok());
+        let _ = fs::remove_file(small_path);
+    }
+
+    #[test]
+    fn example_pipeline_includes_par_each_and_exact_flags() {
+        let catalog = Catalog {
+            tools: vec![ToolDef {
+                op: "hn_search".to_string(),
+                command: "hn search".to_string(),
+                description: "Search HN".to_string(),
+                params: vec![
+                    ToolParam {
+                        name: "query".to_string(),
+                        kind: "string".to_string(),
+                        required: true,
+                        desc: "Search query".to_string(),
+                        arg_name: String::new(),
+                        raw_schema: None,
+                    },
+                    ToolParam {
+                        name: "numeric-filters".to_string(),
+                        kind: "string".to_string(),
+                        required: false,
+                        desc: "Numeric filters".to_string(),
+                        arg_name: "numericFilters".to_string(),
+                        raw_schema: None,
+                    },
+                ],
+                example: String::new(),
+                aliases: vec![],
+                mutating: false,
+            }],
+        };
+        let snippet = generate_example_pipeline(&catalog, "");
+        assert!(snippet.contains("par-each"), "{snippet}");
+        assert!(snippet.contains("hn search"), "{snippet}");
+        assert!(snippet.contains("--query $item"), "{snippet}");
+        assert!(snippet.contains("--numeric-filters"), "{snippet}");
+        assert!(snippet.contains("numericFilters -> --numeric-filters"), "{snippet}");
     }
 }

@@ -1,5 +1,5 @@
 use crate::data::{Catalog, Suite, ToolRegistry};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{ExecOptions, Sandbox};
 use anyhow::{Context, Result};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult,
@@ -9,6 +9,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpMode {
@@ -26,6 +27,13 @@ impl McpMode {
             other => anyhow::bail!("unknown MCP mode `{other}` (use direct or nu)"),
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct McpOptions {
+    pub timeout: Option<Duration>,
+    pub allow_hosts: Vec<String>,
+    pub allow_private_net: bool,
 }
 
 /// Start the rmcp server on stdio and run until the client closes the pipe.
@@ -47,15 +55,42 @@ pub fn serve_with_sources(
     openapi_specs: &[String],
     read_only: bool,
 ) -> Result<()> {
+    serve_with_options(
+        mode,
+        suite,
+        upstreams,
+        openapi_specs,
+        read_only,
+        McpOptions::default(),
+    )
+}
+
+/// Start the rmcp server on stdio with explicit timeout and host-allowlist options.
+pub fn serve_with_options(
+    mode: McpMode,
+    suite: Suite,
+    upstreams: Option<&std::path::Path>,
+    openapi_specs: &[String],
+    read_only: bool,
+    options: McpOptions,
+) -> Result<()> {
     let (registry, catalog) =
         ToolRegistry::load_with_sources(upstreams, openapi_specs, read_only, suite)?;
-    let sandbox = Arc::new(Sandbox::new(Arc::new(registry), catalog.clone())?);
-    let cached_tools = Arc::new(tool_defs(mode, &catalog));
+    let timeout = options.timeout.unwrap_or_else(Sandbox::default_timeout);
+    let sandbox = Arc::new(Sandbox::with_allowed_hosts(
+        Arc::new(registry),
+        catalog.clone(),
+        options.allow_hosts.clone(),
+        options.allow_private_net,
+        timeout,
+    )?);
+    let cached_tools = Arc::new(tool_defs(mode, &catalog, &options.allow_hosts));
     let handler = NucageServer {
         mode,
         catalog: Arc::new(catalog),
         cached_tools,
         sandbox: sandbox.clone(),
+        timeout,
     };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -83,6 +118,7 @@ struct NucageServer {
     catalog: Arc<Catalog>,
     cached_tools: Arc<Vec<Tool>>,
     sandbox: Arc<Sandbox>,
+    timeout: Duration,
 }
 
 impl ServerHandler for NucageServer {
@@ -139,8 +175,30 @@ impl ServerHandler for NucageServer {
                         .into());
                     };
                     let sandbox = self.sandbox.clone();
-                    match tokio::task::spawn_blocking(move || sandbox.execute(&code)).await {
-                        Ok(Ok(out)) => Ok(text_result(out.json).into()),
+                    let timeout = self.timeout;
+                    match tokio::task::spawn_blocking(move || {
+                        sandbox.execute_with_options(
+                            &code,
+                            ExecOptions {
+                                timeout: Some(timeout),
+                                inputs: None,
+                            },
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(out)) => {
+                            tracing::info!(
+                                upstream_calls = out.audit.upstream_calls,
+                                hosts = ?out.audit.hosts,
+                                response_bytes = out.audit.response_bytes,
+                                output_bytes = out.audit.output_bytes,
+                                elapsed_ms = out.audit.elapsed_ms as u64,
+                                truncated = out.audit.truncated,
+                                "execute_nu audit"
+                            );
+                            Ok(text_result(out.json).into())
+                        }
                         Ok(Err(e)) => {
                             Ok(CallToolResult::error(vec![ContentBlock::text(e.to_string())])
                                 .into())
@@ -180,8 +238,15 @@ fn text_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
-fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
+fn tool_defs(mode: McpMode, catalog: &Catalog, allow_hosts: &[String]) -> Vec<Tool> {
     if mode == McpMode::Nu {
+        let mut execute_desc = crate::data::execute_nu_description(catalog);
+        if !allow_hosts.is_empty() {
+            execute_desc.push_str(&format!(
+                "\nAllowed HTTP hosts via `http get <url>`: {}.",
+                allow_hosts.join(", ")
+            ));
+        }
         return vec![
             Tool::new(
                 "search_tools",
@@ -200,7 +265,7 @@ fn tool_defs(mode: McpMode, catalog: &Catalog) -> Vec<Tool> {
             ),
             Tool::new(
                 "execute_nu",
-                crate::data::execute_nu_description(catalog),
+                execute_desc,
                 json!({
                     "type": "object",
                     "properties": { "code": { "type": "string", "description": "Nushell pipeline" } },
