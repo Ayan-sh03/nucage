@@ -1,5 +1,7 @@
 use crate::data::{Catalog, ToolDef, ToolParam};
+use crate::openapi::OpenApiResponse;
 use anyhow::{Context, Result};
+use nu_protocol::{ListStream, PipelineData, Signals, Span, Value as NuValue};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
 use rmcp::service::{RunningService, RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
@@ -15,7 +17,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -36,6 +38,26 @@ pub struct UpstreamConfig {
     pub servers: BTreeMap<String, ServerConfig>,
 }
 
+impl UpstreamConfig {
+    /// Merge `--openapi` CLI specs into this config, deriving clean namespaces
+    /// (or honoring `name=spec` prefixes) and deduplicating collisions.
+    pub fn merge_openapi_specs(&mut self, specs: &[String], read_only: bool) {
+        for raw in specs {
+            let (base_name, spec) = parse_openapi_spec_arg(raw);
+            let mut name = base_name.clone();
+            let mut suffix = 2usize;
+            while self.servers.contains_key(&name) {
+                name = format!("{base_name}_{suffix}");
+                suffix += 1;
+            }
+            self.servers.insert(
+                name,
+                ServerConfig::OpenApi(crate::openapi::OpenApiConfig::from_spec(spec, read_only)),
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerConfig {
@@ -51,10 +73,11 @@ pub enum ServerConfig {
         #[serde(default)]
         headers: BTreeMap<String, String>,
     },
+    OpenApi(crate::openapi::OpenApiConfig),
 }
 
 pub struct Upstreams {
-    runtime: Option<Runtime>,
+    runtime: OnceLock<Runtime>,
     servers: Vec<UpstreamServer>,
     routes: HashMap<String, Route>,
     catalog: Catalog,
@@ -62,10 +85,17 @@ pub struct Upstreams {
     max_bytes: usize,
 }
 
+enum UpstreamBackend {
+    Mcp {
+        client: Client,
+        child: Option<Child>,
+    },
+    OpenApi(Arc<crate::openapi::CompiledOpenApi>),
+}
+
 struct UpstreamServer {
     name: String,
-    client: Client,
-    child: Option<Child>,
+    backend: UpstreamBackend,
 }
 
 struct Route {
@@ -100,6 +130,23 @@ impl Upstreams {
         Ok(upstreams)
     }
 
+    /// Connect a single OpenAPI spec (file path or URL; supports `name=spec` when `name` is `None`).
+    pub fn connect_openapi(spec: &str, name: Option<&str>, read_only: bool) -> Result<Self> {
+        let (server_name, resolved_spec) = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => (sanitize_namespace(explicit), spec.to_string()),
+            None => parse_openapi_spec_arg(spec),
+        };
+        let mut config = UpstreamConfig::default();
+        config.servers.insert(
+            server_name,
+            ServerConfig::OpenApi(crate::openapi::OpenApiConfig::from_spec(
+                resolved_spec,
+                read_only,
+            )),
+        );
+        Self::connect_config(config)
+    }
+
     /// Connect each server independently. Servers that fail to spawn, handshake
     /// or list tools are skipped and reported as `"{name}: {err:#}"` strings.
     /// An empty config (or all servers failing) yields an empty `Upstreams`.
@@ -114,6 +161,18 @@ impl Upstreams {
         Self::connect_inner(config, call_timeout, true)
     }
 
+    fn ensure_runtime(&self) -> Result<&Runtime> {
+        if let Some(rt) = self.runtime.get() {
+            return Ok(rt);
+        }
+        let built = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("building upstream tokio runtime")?;
+        let _ = self.runtime.set(built);
+        Ok(self.runtime.get().expect("runtime initialized"))
+    }
+
     fn connect_inner(
         config: UpstreamConfig,
         call_timeout: Duration,
@@ -122,13 +181,8 @@ impl Upstreams {
         let max_bytes = configured_max_upstream_bytes();
         let connect_timeout = configured_connect_timeout();
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("building upstream tokio runtime")?;
-
         let mut upstreams = Self {
-            runtime: Some(runtime),
+            runtime: OnceLock::new(),
             servers: Vec::new(),
             routes: HashMap::new(),
             catalog: Catalog { tools: Vec::new() },
@@ -139,51 +193,115 @@ impl Upstreams {
 
         for (name, server_config) in config.servers {
             eprintln!("[nucage] connecting upstream `{name}`");
-            let runtime = upstreams
-                .runtime
-                .as_ref()
-                .context("upstream runtime is shut down")?;
-            let result = connect_and_list(
-                runtime,
-                &name,
-                &server_config,
-                call_timeout,
-                connect_timeout,
-                max_bytes,
-            );
-            let (client, child, listed) = match result {
-                Ok(ok) => ok,
-                Err(err) => {
-                    if resilient {
-                        eprintln!("[nucage] upstream `{name}` failed: {err:#}");
-                        errors.push(format!("{name}: {err:#}"));
-                        continue;
-                    }
-                    // `upstreams` drops here, reaping already-connected children.
-                    return Err(err);
-                }
-            };
 
-            let listed_count = listed.len();
-            let server_index = upstreams.servers.len();
-            for tool in listed {
-                let original = tool.name.to_string();
-                let op = format!("{}_{}", sanitize(&name), sanitize(&original));
-                upstreams.routes.insert(
-                    op.clone(),
-                    Route {
-                        server: server_index,
-                        tool: original.clone(),
-                    },
-                );
-                upstreams.catalog.tools.push(to_tool_def(&name, &op, &tool));
+            match &server_config {
+                ServerConfig::OpenApi(openapi_cfg) => {
+                    let compiled_res = if !crate::openapi::is_remote_spec(&openapi_cfg.spec) {
+                        // Local OpenAPI specs compile synchronously without spawning a Tokio runtime.
+                        crate::openapi::CompiledOpenApi::compile_local(
+                            &name,
+                            openapi_cfg,
+                            call_timeout,
+                            max_bytes,
+                        )
+                    } else {
+                        let runtime = upstreams.ensure_runtime()?;
+                        runtime.block_on(async {
+                            tokio::time::timeout(
+                                connect_timeout,
+                                crate::openapi::CompiledOpenApi::compile(
+                                    &name,
+                                    openapi_cfg,
+                                    call_timeout,
+                                    max_bytes,
+                                ),
+                            )
+                            .await
+                            .map_err(|_| {
+                                anyhow::anyhow!(
+                                    "compiling OpenAPI upstream `{name}` timed out after {}",
+                                    format_duration(connect_timeout)
+                                )
+                            })?
+                        })
+                    };
+                    let compiled = match compiled_res {
+                        Ok(ok) => Arc::new(ok),
+                        Err(err) => {
+                            if resilient {
+                                eprintln!("[nucage] upstream `{name}` failed: {err:#}");
+                                errors.push(format!("{name}: {err:#}"));
+                                continue;
+                            }
+                            return Err(err)
+                                .with_context(|| format!("compiling OpenAPI upstream `{name}`"));
+                        }
+                    };
+
+                    let listed_count = compiled.tools().len();
+                    let server_index = upstreams.servers.len();
+                    upstreams.routes.reserve(listed_count);
+                    upstreams.catalog.tools.reserve(listed_count);
+                    for tool in compiled.tools() {
+                        upstreams.routes.insert(
+                            tool.op.clone(),
+                            Route {
+                                server: server_index,
+                                tool: tool.op.clone(),
+                            },
+                        );
+                        upstreams.catalog.tools.push(tool.clone());
+                    }
+                    eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
+                    upstreams.servers.push(UpstreamServer {
+                        name,
+                        backend: UpstreamBackend::OpenApi(compiled),
+                    });
+                }
+                ServerConfig::Stdio { .. } | ServerConfig::Http { .. } => {
+                    let runtime = upstreams.ensure_runtime()?;
+                    let result = connect_and_list(
+                        runtime,
+                        &name,
+                        &server_config,
+                        call_timeout,
+                        connect_timeout,
+                        max_bytes,
+                    );
+                    let (client, child, listed) = match result {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            if resilient {
+                                eprintln!("[nucage] upstream `{name}` failed: {err:#}");
+                                errors.push(format!("{name}: {err:#}"));
+                                continue;
+                            }
+                            // `upstreams` drops here, reaping already-connected children.
+                            return Err(err);
+                        }
+                    };
+
+                    let listed_count = listed.len();
+                    let server_index = upstreams.servers.len();
+                    for tool in listed {
+                        let original = tool.name.to_string();
+                        let op = format!("{}_{}", sanitize(&name), sanitize(&original));
+                        upstreams.routes.insert(
+                            op.clone(),
+                            Route {
+                                server: server_index,
+                                tool: original.clone(),
+                            },
+                        );
+                        upstreams.catalog.tools.push(to_tool_def(&name, &op, &tool));
+                    }
+                    eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
+                    upstreams.servers.push(UpstreamServer {
+                        name,
+                        backend: UpstreamBackend::Mcp { client, child },
+                    });
+                }
             }
-            eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
-            upstreams.servers.push(UpstreamServer {
-                name,
-                client,
-                child,
-            });
         }
 
         Ok((upstreams, errors))
@@ -220,31 +338,53 @@ impl Upstreams {
             .get(route.server)
             .ok_or_else(|| format!("missing upstream server for `{op}`"))?;
         let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| "upstream runtime is shut down".to_string())?;
+            .ensure_runtime()
+            .map_err(|e| format!("{e:#}"))?;
 
-        let params = CallToolRequestParams::new(route.tool.clone()).with_arguments(args);
-        let peer = server.client.peer().clone();
         let server_name = server.name.clone();
         let tool_name = route.tool.clone();
         let timeout = self.call_timeout;
         let max_bytes = self.max_bytes;
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let handle = runtime.spawn(async move {
-            let outcome = match tokio::time::timeout(timeout, peer.call_tool(params)).await {
-                Ok(Ok(result)) => mcp_result_to_json(result, max_bytes),
-                Ok(Err(e)) => Err(format!(
-                    "upstream `{server_name}` tool `{tool_name}` failed: {e}"
-                )),
-                Err(_) => Err(format!(
-                    "upstream `{server_name}` tool `{tool_name}` timed out after {}",
-                    format_duration(timeout)
-                )),
-            };
-            let _ = tx.send(outcome);
-        });
+        let handle = match &server.backend {
+            UpstreamBackend::Mcp { client, .. } => {
+                let params = CallToolRequestParams::new(tool_name.clone()).with_arguments(args);
+                let peer = client.peer().clone();
+                runtime.spawn(async move {
+                    let outcome =
+                        match tokio::time::timeout(timeout, peer.call_tool(params)).await {
+                            Ok(Ok(result)) => mcp_result_to_json(result, max_bytes),
+                            Ok(Err(e)) => Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` failed: {e}"
+                            )),
+                            Err(_) => Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                format_duration(timeout)
+                            )),
+                        };
+                    let _ = tx.send(outcome);
+                })
+            }
+            UpstreamBackend::OpenApi(compiled) => {
+                let compiled = Arc::clone(compiled);
+                runtime.spawn(async move {
+                    let outcome = match tokio::time::timeout(
+                        timeout,
+                        compiled.call_owned(&tool_name, args),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(format!(
+                            "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                            format_duration(timeout)
+                        )),
+                    };
+                    let _ = tx.send(outcome);
+                })
+            }
+        };
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
         match rx.recv_timeout(outer_timeout) {
@@ -264,13 +404,265 @@ impl Upstreams {
             )),
         }
     }
+
+    /// Zero-DOM streaming Nushell fast path for upstream OpenAPI and MCP calls.
+    ///
+    /// - OpenAPI responses bypass `serde_json::Value` completely via `call_raw` ->
+    ///   `crate::value::json_bytes_to_pipeline`.
+    /// - MCP `ContentBlock::Text` responses move `String::into_bytes()` straight into
+    ///   `json_bytes_to_pipeline` without intermediate DOM allocation.
+    pub fn call_nu(
+        &self,
+        op: &str,
+        args: Map<String, Value>,
+        span: Span,
+        signals: Signals,
+    ) -> Result<PipelineData, String> {
+        let route = self
+            .routes
+            .get(op)
+            .ok_or_else(|| format!("unknown upstream tool `{op}`"))?;
+        let server = self
+            .servers
+            .get(route.server)
+            .ok_or_else(|| format!("missing upstream server for `{op}`"))?;
+        let runtime = self
+            .ensure_runtime()
+            .map_err(|e| format!("{e:#}"))?;
+
+        let server_name = server.name.clone();
+        let tool_name = route.tool.clone();
+        let timeout = self.call_timeout;
+        let max_bytes = self.max_bytes;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = match &server.backend {
+            UpstreamBackend::Mcp { client, .. } => {
+                let params = CallToolRequestParams::new(tool_name.clone()).with_arguments(args);
+                let peer = client.peer().clone();
+                runtime.spawn(async move {
+                    let outcome =
+                        match tokio::time::timeout(timeout, peer.call_tool(params)).await {
+                            Ok(Ok(result)) => mcp_result_to_raw(result, max_bytes),
+                            Ok(Err(e)) => Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` failed: {e}"
+                            )),
+                            Err(_) => Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                format_duration(timeout)
+                            )),
+                        };
+                    let _ = tx.send(outcome);
+                })
+            }
+            UpstreamBackend::OpenApi(compiled) => {
+                let compiled = Arc::clone(compiled);
+                runtime.spawn(async move {
+                    let outcome = match tokio::time::timeout(
+                        timeout,
+                        compiled.call_raw(&tool_name, args),
+                    )
+                    .await
+                    {
+                        Ok(Ok(OpenApiResponse::Empty)) => Ok(RawUpstreamOutcome::Empty),
+                        Ok(Ok(OpenApiResponse::JsonBytes(bytes))) => {
+                            Ok(RawUpstreamOutcome::JsonBytes(bytes))
+                        }
+                        Ok(Ok(OpenApiResponse::Text(text))) => Ok(RawUpstreamOutcome::Text(text)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(format!(
+                            "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                            format_duration(timeout)
+                        )),
+                    };
+                    let _ = tx.send(outcome);
+                })
+            }
+        };
+
+        let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
+        let raw_outcome = match rx.recv_timeout(outer_timeout) {
+            Ok(outcome) => outcome?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                handle.abort();
+                return Err(format!(
+                    "upstream `{}` tool `{}` timed out after {}",
+                    server.name,
+                    route.tool,
+                    format_duration(timeout)
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "upstream `{}` tool `{}` task terminated unexpectedly",
+                    server.name, route.tool
+                ));
+            }
+        };
+
+        match raw_outcome {
+            RawUpstreamOutcome::Empty => Ok(PipelineData::value(NuValue::nothing(span), None)),
+            RawUpstreamOutcome::Text(s) => Ok(PipelineData::value(NuValue::string(s, span), None)),
+            RawUpstreamOutcome::JsonBytes(bytes) => {
+                crate::value::json_bytes_to_pipeline(bytes, span, signals)
+            }
+            RawUpstreamOutcome::JsonValue(Value::Array(items)) => {
+                let iter = items
+                    .into_iter()
+                    .map(move |item| crate::value::json_to_nu_owned(item, span));
+                Ok(PipelineData::list_stream(
+                    ListStream::new(iter, span, signals),
+                    None,
+                ))
+            }
+            RawUpstreamOutcome::JsonValue(other) => Ok(PipelineData::value(
+                crate::value::json_to_nu_owned(other, span),
+                None,
+            )),
+        }
+    }
 }
 
-fn read_config(path: &Path) -> Result<UpstreamConfig> {
+enum RawUpstreamOutcome {
+    Empty,
+    JsonBytes(Vec<u8>),
+    Text(String),
+    JsonValue(Value),
+}
+
+pub fn read_config(path: &Path) -> Result<UpstreamConfig> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading upstream config {}", path.display()))?;
     serde_json::from_str(&text)
         .with_context(|| format!("parsing upstream config {}", path.display()))
+}
+
+/// Parse a CLI `--openapi` argument (`SPEC` or `name=SPEC`) into `(namespace, spec)`.
+pub fn parse_openapi_spec_arg(raw: &str) -> (String, String) {
+    if let Some(eq_idx) = raw.find('=') {
+        let prefix = &raw[..eq_idx];
+        let rest = &raw[eq_idx + 1..];
+        let looks_like_name = !prefix.is_empty()
+            && !rest.is_empty()
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if looks_like_name {
+            return (sanitize_namespace(prefix), rest.to_string());
+        }
+    }
+    (derive_openapi_namespace(raw), raw.to_string())
+}
+
+fn derive_openapi_namespace(spec: &str) -> String {
+    const GENERIC_STEMS: &[&str] = &[
+        "openapi",
+        "swagger",
+        "spec",
+        "schema",
+        "api",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "index",
+        "docs",
+    ];
+
+    let trimmed = spec.trim();
+    if let Some(after_scheme) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let without_frag = after_scheme.split('#').next().unwrap_or(after_scheme);
+        let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+        let mut parts = without_query.splitn(2, '/');
+        let authority = parts.next().unwrap_or("");
+        let path_part = parts.next().unwrap_or("");
+
+        if let Some(last_seg) = path_part.rsplit('/').find(|s| !s.is_empty()) {
+            let stem = strip_spec_extension(last_seg);
+            let stem_clean = sanitize_namespace(stem);
+            if !stem_clean.is_empty() && !GENERIC_STEMS.contains(&stem_clean.as_str()) {
+                return stem_clean;
+            }
+        }
+
+        let host = authority
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority)
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| c == '[' || c == ']');
+        let is_ip_or_local = host.is_empty()
+            || host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok();
+        if !is_ip_or_local {
+            let stripped = host
+                .strip_prefix("api.")
+                .or_else(|| host.strip_prefix("www."))
+                .or_else(|| host.strip_prefix("docs."))
+                .unwrap_or(host);
+            if let Some(label) = stripped.split('.').next().filter(|s| !s.is_empty()) {
+                return sanitize_namespace(label);
+            }
+        }
+
+        if let Some(last_seg) = path_part.rsplit('/').find(|s| !s.is_empty()) {
+            let stem = sanitize_namespace(strip_spec_extension(last_seg));
+            if !stem.is_empty() {
+                return stem;
+            }
+        }
+        return "api".to_string();
+    }
+
+    if let Some(stem) = Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return sanitize_namespace(stem);
+    }
+    "api".to_string()
+}
+
+fn strip_spec_extension(segment: &str) -> &str {
+    for ext in [".json", ".yaml", ".yml", ".JSON", ".YAML", ".YML"] {
+        if let Some(stripped) = segment.strip_suffix(ext) {
+            if !stripped.is_empty() {
+                return stripped;
+            }
+        }
+    }
+    segment
+}
+
+fn sanitize_namespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (c == '-' || c == '_') && !out.is_empty() && !prev_sep {
+            out.push(c);
+            prev_sep = true;
+        } else if !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('-') || out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "api".to_string()
+    } else {
+        out
+    }
 }
 
 /// Connect one server and list its tools, bounded by `connect_timeout` for each
@@ -375,7 +767,10 @@ async fn kill_and_reap(child: &mut Child) {
 impl Drop for Upstreams {
     fn drop(&mut self) {
         for server in &mut self.servers {
-            if let Some(child) = &mut server.child {
+            if let UpstreamBackend::Mcp {
+                child: Some(child), ..
+            } = &mut server.backend
+            {
                 let _ = child.start_kill();
             }
         }
@@ -389,7 +784,10 @@ impl Drop for Upstreams {
             if let Some(rt) = runtime {
                 rt.block_on(async {
                     for server in &mut servers {
-                        if let Some(child) = server.child.as_mut() {
+                        if let UpstreamBackend::Mcp {
+                            child: Some(child), ..
+                        } = &mut server.backend
+                        {
                             kill_and_reap(child).await;
                         }
                     }
@@ -512,11 +910,20 @@ async fn connect_one(
             let client = ().serve(transport).await?;
             Ok((client, None))
         }
+        ServerConfig::OpenApi(_) => {
+            anyhow::bail!("internal error: OpenAPI upstream dispatched through MCP connector")
+        }
     }
 }
 
 #[derive(Debug)]
 struct HttpTransportError(String);
+
+impl HttpTransportError {
+    fn redacted(msg: String, secrets: &[String]) -> Self {
+        Self(crate::openapi::redact_secrets(&msg, secrets))
+    }
+}
 
 impl fmt::Display for HttpTransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -527,12 +934,13 @@ impl fmt::Display for HttpTransportError {
 impl std::error::Error for HttpTransportError {}
 
 /// Streamable HTTP MCP client transport (POST JSON-RPC -> JSON or SSE response,
-/// with `Mcp-Session-Id` tracking, custom headers, bounded streaming reads,
-/// concurrent post-handshake fan-out, and `DELETE` on close).
+/// with `Mcp-Session-Id` tracking, custom `${ENV_VAR}` headers + secret redaction,
+/// bounded streaming reads, concurrent post-handshake fan-out, and `DELETE` on close).
 struct StreamableHttpTransport {
     client: reqwest::Client,
     url: String,
-    headers: Arc<BTreeMap<String, String>>,
+    headers: Arc<Vec<(String, String)>>,
+    secrets: Arc<Vec<String>>,
     session_id: Arc<RwLock<Option<String>>>,
     protocol_version: Arc<RwLock<Option<String>>>,
     initialized: Arc<AtomicBool>,
@@ -549,6 +957,7 @@ impl StreamableHttpTransport {
         request_timeout: Duration,
         max_bytes: usize,
     ) -> Result<Self> {
+        let (resolved_headers, secrets) = crate::openapi::interpolate_env_headers(&headers);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -557,7 +966,8 @@ impl StreamableHttpTransport {
         Ok(Self {
             client,
             url,
-            headers: Arc::new(headers),
+            headers: Arc::new(resolved_headers),
+            secrets: Arc::new(secrets),
             session_id: Arc::new(RwLock::new(None)),
             protocol_version: Arc::new(RwLock::new(None)),
             initialized: Arc::new(AtomicBool::new(false)),
@@ -574,12 +984,16 @@ async fn read_response_bounded(
     resp: &mut reqwest::Response,
     max_bytes: usize,
     url: &str,
+    secrets: &[String],
 ) -> Result<Vec<u8>, HttpTransportError> {
     if let Some(content_len) = resp.content_length() {
         if content_len > max_bytes as u64 {
-            return Err(HttpTransportError(format!(
-                "HTTP response from {url} declared Content-Length {content_len} exceeding max size ({max_bytes} bytes)"
-            )));
+            return Err(HttpTransportError::redacted(
+                format!(
+                    "HTTP response from {url} declared Content-Length {content_len} exceeding max size ({max_bytes} bytes)"
+                ),
+                secrets,
+            ));
         }
     }
     let initial_cap = resp
@@ -587,15 +1001,17 @@ async fn read_response_bounded(
         .map(|n| (n as usize).min(max_bytes).min(64 * 1024))
         .unwrap_or(0);
     let mut buf = Vec::with_capacity(initial_cap);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| HttpTransportError(format!("reading HTTP response body from {url}: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        HttpTransportError::redacted(
+            format!("reading HTTP response body from {url}: {e}"),
+            secrets,
+        )
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(HttpTransportError(format!(
-                "HTTP response from {url} exceeded max size ({max_bytes} bytes)"
-            )));
+            return Err(HttpTransportError::redacted(
+                format!("HTTP response from {url} exceeded max size ({max_bytes} bytes)"),
+                secrets,
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -622,7 +1038,8 @@ async fn read_error_snippet(resp: &mut reqwest::Response, limit: usize) -> Strin
 async fn execute_http_post(
     client: reqwest::Client,
     url: String,
-    headers: Arc<BTreeMap<String, String>>,
+    headers: Arc<Vec<(String, String)>>,
+    secrets: Arc<Vec<String>>,
     session_id: Arc<RwLock<Option<String>>>,
     protocol_version: Arc<RwLock<Option<String>>>,
     initialized: Arc<AtomicBool>,
@@ -645,11 +1062,9 @@ async fn execute_http_post(
         req = req.header("MCP-Protocol-Version", ver.as_str());
     }
 
-    let mut resp = req
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| HttpTransportError(format!("HTTP POST to {url} failed: {e}")))?;
+    let mut resp = req.body(body).send().await.map_err(|e| {
+        HttpTransportError::redacted(format!("HTTP POST to {url} failed: {e}"), &secrets)
+    })?;
 
     let status = resp.status();
     if let Some(sid) = resp
@@ -670,28 +1085,35 @@ async fn execute_http_post(
 
     if !status.is_success() {
         let snippet = read_error_snippet(&mut resp, MAX_HTTP_ERROR_BODY_BYTES).await;
-        return Err(HttpTransportError(format!(
-            "HTTP {status} from {url}: {snippet}"
-        )));
+        return Err(HttpTransportError::redacted(
+            format!("HTTP {status} from {url}: {snippet}"),
+            &secrets,
+        ));
     }
 
     if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
         if expect_response {
-            return Err(HttpTransportError(format!(
-                "HTTP {status} empty response from {url} for JSON-RPC request"
-            )));
+            return Err(HttpTransportError::redacted(
+                format!("HTTP {status} empty response from {url} for JSON-RPC request"),
+                &secrets,
+            ));
         }
         return Ok(());
     }
 
-    let raw_bytes = read_response_bounded(&mut resp, max_bytes, &url).await?;
-    let text = String::from_utf8(raw_bytes)
-        .map_err(|e| HttpTransportError(format!("invalid UTF-8 in HTTP response from {url}: {e}")))?;
+    let raw_bytes = read_response_bounded(&mut resp, max_bytes, &url, &secrets).await?;
+    let text = String::from_utf8(raw_bytes).map_err(|e| {
+        HttpTransportError::redacted(
+            format!("invalid UTF-8 in HTTP response from {url}: {e}"),
+            &secrets,
+        )
+    })?;
     if text.trim().is_empty() {
         if expect_response {
-            return Err(HttpTransportError(format!(
-                "empty HTTP response body from {url} for JSON-RPC request"
-            )));
+            return Err(HttpTransportError::redacted(
+                format!("empty HTTP response body from {url} for JSON-RPC request"),
+                &secrets,
+            ));
         }
         return Ok(());
     }
@@ -709,7 +1131,10 @@ async fn execute_http_post(
             continue;
         }
         let raw: Value = serde_json::from_str(trimmed).map_err(|e| {
-            HttpTransportError(format!("invalid JSON-RPC response from {url}: {e}"))
+            HttpTransportError::redacted(
+                format!("invalid JSON-RPC response from {url}: {e}"),
+                &secrets,
+            )
         })?;
         if let Some(ver) = raw
             .get("result")
@@ -723,7 +1148,10 @@ async fn execute_http_post(
             for entry in batch {
                 let msg: RxJsonRpcMessage<RoleClient> =
                     serde_json::from_value(entry).map_err(|e| {
-                        HttpTransportError(format!("decoding JSON-RPC batch entry: {e}"))
+                        HttpTransportError::redacted(
+                            format!("decoding JSON-RPC batch entry: {e}"),
+                            &secrets,
+                        )
                     })?;
                 tx.send(msg).map_err(|_| {
                     HttpTransportError("HTTP transport receiver dropped".to_string())
@@ -732,7 +1160,10 @@ async fn execute_http_post(
             }
         } else {
             let msg: RxJsonRpcMessage<RoleClient> = serde_json::from_value(raw).map_err(|e| {
-                HttpTransportError(format!("decoding JSON-RPC message: {e}"))
+                HttpTransportError::redacted(
+                    format!("decoding JSON-RPC message: {e}"),
+                    &secrets,
+                )
             })?;
             tx.send(msg).map_err(|_| {
                 HttpTransportError("HTTP transport receiver dropped".to_string())
@@ -742,9 +1173,10 @@ async fn execute_http_post(
     }
 
     if expect_response && delivered == 0 {
-        return Err(HttpTransportError(format!(
-            "HTTP response from {url} contained no JSON-RPC payloads"
-        )));
+        return Err(HttpTransportError::redacted(
+            format!("HTTP response from {url} contained no JSON-RPC payloads"),
+            &secrets,
+        ));
     }
 
     Ok(())
@@ -760,6 +1192,7 @@ impl Transport<RoleClient> for StreamableHttpTransport {
         let client = self.client.clone();
         let url = self.url.clone();
         let headers = self.headers.clone();
+        let secrets = self.secrets.clone();
         let session_id = self.session_id.clone();
         let protocol_version = self.protocol_version.clone();
         let initialized = self.initialized.clone();
@@ -783,12 +1216,14 @@ impl Transport<RoleClient> for StreamableHttpTransport {
             // then dispatch post-handshake requests concurrently so `par-each` fan-outs
             // never head-of-line block behind a single slow HTTP call.
             if !initialized.load(Ordering::Acquire) {
+                let secrets_timeout = secrets.clone();
                 return tokio::time::timeout(
                     request_timeout,
                     execute_http_post(
                         client,
                         url.clone(),
                         headers,
+                        secrets,
                         session_id,
                         protocol_version,
                         initialized,
@@ -800,21 +1235,26 @@ impl Transport<RoleClient> for StreamableHttpTransport {
                 )
                 .await
                 .map_err(|_| {
-                    HttpTransportError(format!(
-                        "HTTP request to {url} timed out after {}",
-                        format_duration(request_timeout)
-                    ))
+                    HttpTransportError::redacted(
+                        format!(
+                            "HTTP request to {url} timed out after {}",
+                            format_duration(request_timeout)
+                        ),
+                        &secrets_timeout,
+                    )
                 })?;
             }
 
             let tx_err = tx.clone();
             tokio::spawn(async move {
+                let secrets_timeout = secrets.clone();
                 let res = tokio::time::timeout(
                     request_timeout,
                     execute_http_post(
                         client,
                         url.clone(),
                         headers,
+                        secrets,
                         session_id,
                         protocol_version,
                         initialized,
@@ -829,9 +1269,12 @@ impl Transport<RoleClient> for StreamableHttpTransport {
                 let err_msg = match res {
                     Ok(Ok(())) => return,
                     Ok(Err(e)) => e.to_string(),
-                    Err(_) => format!(
-                        "HTTP request to {url} timed out after {}",
-                        format_duration(request_timeout)
+                    Err(_) => crate::openapi::redact_secrets(
+                        &format!(
+                            "HTTP request to {url} timed out after {}",
+                            format_duration(request_timeout)
+                        ),
+                        &secrets_timeout,
                     ),
                 };
 
@@ -923,6 +1366,7 @@ fn to_tool_def(server: &str, op: &str, tool: &Tool) -> ToolDef {
         params,
         example,
         aliases: vec![server.to_string(), tool_name],
+        mutating: false,
     }
 }
 
@@ -1056,7 +1500,10 @@ fn sanitize(value: &str) -> String {
     out
 }
 
-fn mcp_result_to_json(result: CallToolResult, max_bytes: usize) -> Result<Value, String> {
+fn extract_mcp_text_and_check(
+    result: CallToolResult,
+    max_bytes: usize,
+) -> Result<(Option<Value>, String), String> {
     let mut total_text_bytes = 0usize;
     let mut text_blocks = 0usize;
     for block in &result.content {
@@ -1109,12 +1556,122 @@ fn mcp_result_to_json(result: CallToolResult, max_bytes: usize) -> Result<Value,
         });
     }
 
-    if let Some(structured) = result.structured_content {
+    Ok((result.structured_content, text))
+}
+
+fn mcp_result_to_json(result: CallToolResult, max_bytes: usize) -> Result<Value, String> {
+    let (structured, text) = extract_mcp_text_and_check(result, max_bytes)?;
+    if let Some(structured) = structured {
         return Ok(structured);
     }
-
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn mcp_result_to_raw(
+    result: CallToolResult,
+    max_bytes: usize,
+) -> Result<RawUpstreamOutcome, String> {
+    let (structured, text) = extract_mcp_text_and_check(result, max_bytes)?;
+    if let Some(structured) = structured {
+        return Ok(RawUpstreamOutcome::JsonValue(structured));
+    }
+    if text.trim().is_empty() {
+        return Ok(RawUpstreamOutcome::Empty);
+    }
+    Ok(RawUpstreamOutcome::JsonBytes(text.into_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_openapi_spec_arg_names_and_urls() {
+        assert_eq!(
+            parse_openapi_spec_arg("petstore.yaml"),
+            ("petstore".to_string(), "petstore.yaml".to_string())
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("/tmp/specs/github.json"),
+            ("github".to_string(), "/tmp/specs/github.json".to_string())
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("gh=https://api.github.com/openapi.json"),
+            (
+                "gh".to_string(),
+                "https://api.github.com/openapi.json".to_string()
+            )
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("https://api.github.com/openapi.json"),
+            (
+                "github".to_string(),
+                "https://api.github.com/openapi.json".to_string()
+            )
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("https://petstore3.swagger.io/api/v3/openapi.json"),
+            (
+                "petstore3".to_string(),
+                "https://petstore3.swagger.io/api/v3/openapi.json".to_string()
+            )
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("https://example.com/spec?v=3"),
+            (
+                "example".to_string(),
+                "https://example.com/spec?v=3".to_string()
+            )
+        );
+        assert_eq!(
+            parse_openapi_spec_arg("http://127.0.0.1:8080/openapi.json"),
+            (
+                "openapi".to_string(),
+                "http://127.0.0.1:8080/openapi.json".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn deserialize_openapi_server_config_and_merge() {
+        let json_cfg = r#"{
+            "servers": {
+                "petstore": {
+                    "type": "openapi",
+                    "spec": "petstore.yaml"
+                },
+                "writable": {
+                    "type": "openapi",
+                    "spec": "https://api.example.com/openapi.json",
+                    "read_only": false,
+                    "headers": { "Authorization": "Bearer ${TEST_TOKEN}" }
+                }
+            }
+        }"#;
+        let mut cfg: UpstreamConfig = serde_json::from_str(json_cfg).unwrap();
+        match cfg.servers.get("petstore") {
+            Some(ServerConfig::OpenApi(oa)) => {
+                assert_eq!(oa.spec, "petstore.yaml");
+                assert!(oa.read_only);
+            }
+            other => panic!("expected OpenApi, got {other:?}"),
+        }
+        match cfg.servers.get("writable") {
+            Some(ServerConfig::OpenApi(oa)) => {
+                assert!(!oa.read_only);
+                assert_eq!(
+                    oa.headers.get("Authorization").map(String::as_str),
+                    Some("Bearer ${TEST_TOKEN}")
+                );
+            }
+            other => panic!("expected OpenApi, got {other:?}"),
+        }
+
+        cfg.merge_openapi_specs(&["petstore.yaml".to_string(), "gh=spec.json".to_string()], true);
+        assert!(cfg.servers.contains_key("petstore_2"));
+        assert!(cfg.servers.contains_key("gh"));
+    }
 }

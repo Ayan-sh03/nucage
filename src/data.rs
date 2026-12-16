@@ -62,6 +62,10 @@ impl ToolParam {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
     pub op: String,
@@ -72,6 +76,9 @@ pub struct ToolDef {
     pub example: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// True for mutating operations (e.g. POST/PUT/PATCH/DELETE in OpenAPI specs).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mutating: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +525,47 @@ impl ToolRegistry {
         Self::load_for_suite(Suite::Default, upstreams)
     }
 
+    /// Connect directly to a single OpenAPI spec (local file path or HTTP(S) URL;
+    /// supports optional `name=spec` prefix when `name` is `None`).
+    pub fn load_with_openapi(
+        spec: &str,
+        name: Option<&str>,
+        read_only: bool,
+    ) -> Result<(Self, Catalog)> {
+        let upstreams = crate::upstream::Upstreams::connect_openapi(spec, name, read_only)?;
+        Ok(Self::from_upstreams(upstreams))
+    }
+
+    /// Load from optional upstream config file and/or OpenAPI spec paths/URLs, or
+    /// fall back to the named mock benchmark suite when neither is provided.
+    ///
+    /// When both `upstreams` and `openapi_specs` are specified, their server
+    /// configs are merged into a single `UpstreamConfig`.
+    pub fn load_with_sources(
+        upstreams: Option<&Path>,
+        openapi_specs: &[String],
+        read_only: bool,
+        suite: Suite,
+    ) -> Result<(Self, Catalog)> {
+        if upstreams.is_none() && openapi_specs.is_empty() {
+            return Self::load_for_suite(suite, None);
+        }
+        let mut config = match upstreams {
+            Some(path) => crate::upstream::read_config(path)?,
+            None => crate::upstream::UpstreamConfig::default(),
+        };
+        if !read_only {
+            for server in config.servers.values_mut() {
+                if let crate::upstream::ServerConfig::OpenApi(cfg) = server {
+                    cfg.read_only = false;
+                }
+            }
+        }
+        config.merge_openapi_specs(openapi_specs, read_only);
+        let connected = crate::upstream::Upstreams::connect_config(config)?;
+        Ok(Self::from_upstreams(connected))
+    }
+
     /// Load a named mock benchmark suite, or connect to real upstream MCP servers.
     pub fn load_for_suite(suite: Suite, upstreams: Option<&Path>) -> Result<(Self, Catalog)> {
         if let Some(path) = upstreams {
@@ -628,8 +676,7 @@ impl ToolRegistry {
         signals: Signals,
     ) -> Result<PipelineData, String> {
         if let Some(upstreams) = &self.upstreams {
-            let value = upstreams.call_owned(op, args.clone())?;
-            return Ok(json_value_to_pipeline(value, span, signals));
+            return upstreams.call_nu(op, args.clone(), span, signals);
         }
 
         if let Some(raw_json) = &self.raw_json_fresh {
@@ -2806,14 +2853,35 @@ const SEARCH_STOPWORDS: &[&str] = &[
 pub fn search_catalog(catalog: &Catalog, query: &str, detail: bool) -> Value {
     let query_norm = normalize_command_query(query);
     let query_tokens = tokenize(query);
-    let mut scored: Vec<(usize, &ToolDef)> = catalog
-        .tools
-        .iter()
-        .filter_map(|tool| {
-            let score = score_tool(tool, &query_norm, &query_tokens);
-            (score > 0 || query_tokens.is_empty()).then_some((score, tool))
-        })
-        .collect();
+    let mut significant: HashSet<&str> = HashSet::new();
+    let mut stopwords: HashSet<&str> = HashSet::new();
+    for tok in &query_tokens {
+        if is_stopword(tok) {
+            stopwords.insert(tok.as_str());
+        } else {
+            significant.insert(tok.as_str());
+        }
+    }
+
+    let mut scratch = ScoreScratch::default();
+    let mut scored: Vec<(usize, &ToolDef)> = if query_tokens.is_empty() {
+        catalog.tools.iter().map(|tool| (0, tool)).collect()
+    } else {
+        catalog
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                let score = score_tool(
+                    tool,
+                    &query_norm,
+                    &significant,
+                    &stopwords,
+                    &mut scratch,
+                );
+                (score > 0).then_some((score, tool))
+            })
+            .collect()
+    };
 
     // Never dead-end: unknown queries get a compact slice of the catalog so the model can
     // pick a command instead of searching again.
@@ -2856,6 +2924,14 @@ pub fn search_catalog(catalog: &Catalog, query: &str, detail: bool) -> Value {
         "matches": matches,
     });
 
+    if catalog.tools.len() > 30 && (query_tokens.is_empty() || fallback) {
+        let namespaces: Vec<String> = catalog_index(catalog)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        out["namespaces"] = json!(namespaces);
+    }
+
     // Full schemas only when the query is unambiguous or detail is requested,
     // capped to at most 3 top matches.
     if detail || (!fallback && scored.len() == 1) {
@@ -2879,6 +2955,9 @@ pub fn compact_tool_line(tool: &ToolDef) -> String {
         }
     }
     line.push_str(" - ");
+    if tool.mutating {
+        line.push_str("[write] ");
+    }
     line.push_str(&short_description(&tool.description));
     line
 }
@@ -2964,17 +3043,16 @@ pub fn catalog_index(catalog: &Catalog) -> String {
                 .iter()
                 .take(14)
                 .map(|tool| {
-                    tool.command
+                    let sub = tool
+                        .command
                         .split_whitespace()
                         .skip(1)
                         .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .map(|name| {
-                    if name.is_empty() {
-                        tools[0].op.clone()
+                        .join(" ");
+                    if sub.is_empty() {
+                        tool.op.clone()
                     } else {
-                        name
+                        sub
                     }
                 })
                 .collect();
@@ -3038,33 +3116,49 @@ fn is_stopword(token: &str) -> bool {
     SEARCH_STOPWORDS.contains(&token)
 }
 
-fn score_tool(tool: &ToolDef, query_norm: &str, query_tokens: &[String]) -> usize {
-    if query_tokens.is_empty() {
+#[derive(Default)]
+struct ScoreScratch {
+    names: HashSet<String>,
+    aliases: HashSet<String>,
+    description: HashSet<String>,
+    ns_tokens: Vec<String>,
+}
+
+fn score_tool(
+    tool: &ToolDef,
+    query_norm: &str,
+    significant: &HashSet<&str>,
+    stopwords: &HashSet<&str>,
+    scratch: &mut ScoreScratch,
+) -> usize {
+    if significant.is_empty() && stopwords.is_empty() {
         return 0;
     }
 
-    let mut significant: HashSet<&str> = HashSet::new();
-    let mut stopwords: HashSet<&str> = HashSet::new();
-    for tok in query_tokens {
-        if is_stopword(tok) {
-            stopwords.insert(tok.as_str());
-        } else {
-            significant.insert(tok.as_str());
-        }
+    scratch.names.clear();
+    tokenize_into(&tool.op, &mut scratch.names);
+    tokenize_into(&tool.command, &mut scratch.names);
+
+    scratch.aliases.clear();
+    for alias in &tool.aliases {
+        tokenize_into(alias, &mut scratch.aliases);
     }
 
-    let names = token_set([tool.op.as_str(), tool.command.as_str()]);
-    let aliases = token_set(tool.aliases.iter().map(String::as_str));
-    let mut description_parts = vec![tool.description.as_str(), tool.example.as_str()];
+    scratch.description.clear();
+    tokenize_into(&tool.description, &mut scratch.description);
+    tokenize_into(&tool.example, &mut scratch.description);
     for param in &tool.params {
-        description_parts.push(param.name.as_str());
-        description_parts.push(param.desc.as_str());
+        tokenize_into(&param.name, &mut scratch.description);
+        tokenize_into(&param.desc, &mut scratch.description);
     }
-    let description = token_set(description_parts);
 
     let sig_matched = significant
         .iter()
-        .filter(|&&t| names.contains(t) || aliases.contains(t) || description.contains(t))
+        .filter(|&&t| {
+            scratch.names.contains(t)
+                || scratch.aliases.contains(t)
+                || scratch.description.contains(t)
+        })
         .count();
 
     if !significant.is_empty() && sig_matched == 0 {
@@ -3075,18 +3169,23 @@ fn score_tool(tool: &ToolDef, query_norm: &str, query_tokens: &[String]) -> usiz
 
     // Strong bonuses for exact command or op matches.
     if !query_norm.is_empty() {
-        if query_norm == tool.command.to_ascii_lowercase() {
+        if query_norm.eq_ignore_ascii_case(&tool.command) {
             score += 100;
         }
-        if query_norm == tool.op.to_ascii_lowercase() {
+        if query_norm.eq_ignore_ascii_case(&tool.op) {
             score += 100;
         }
     }
 
     // Namespace match bonus (first word of `command`).
     if let Some(ns_word) = tool.command.split_whitespace().next() {
-        let ns_tokens = tokenize(ns_word);
-        if ns_tokens.iter().any(|t| significant.contains(t.as_str())) {
+        scratch.ns_tokens.clear();
+        tokenize_into_vec(ns_word, &mut scratch.ns_tokens);
+        if scratch
+            .ns_tokens
+            .iter()
+            .any(|t| significant.contains(t.as_str()))
+        {
             score += 10;
         }
     }
@@ -3096,23 +3195,25 @@ fn score_tool(tool: &ToolDef, query_norm: &str, query_tokens: &[String]) -> usiz
         score += 25;
     }
 
-    for &tok in &significant {
-        if names.contains(tok) {
+    for &tok in significant {
+        if scratch.names.contains(tok) {
             score += 3;
         }
-        if aliases.contains(tok) {
+        if scratch.aliases.contains(tok) {
             score += 2;
         }
-        if description.contains(tok) {
+        if scratch.description.contains(tok) {
             score += 1;
         }
     }
 
     // Stopwords only act as gentle tie-breakers (or fallback when query has only stopwords).
-    for &tok in &stopwords {
-        if names.contains(tok) {
+    for &tok in stopwords {
+        if scratch.names.contains(tok) {
             score += 1;
-        } else if significant.is_empty() && (aliases.contains(tok) || description.contains(tok)) {
+        } else if significant.is_empty()
+            && (scratch.aliases.contains(tok) || scratch.description.contains(tok))
+        {
             score += 1;
         }
     }
@@ -3120,29 +3221,66 @@ fn score_tool(tool: &ToolDef, query_norm: &str, query_tokens: &[String]) -> usiz
     score
 }
 
-fn token_set<'a>(parts: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
-    parts.into_iter().flat_map(tokenize).collect()
+fn normalize_token(raw: &str) -> String {
+    let token = raw.to_ascii_lowercase();
+    if token == "prs" {
+        return "pr".to_string();
+    }
+    let trim = token.len() > 3
+        && token.ends_with('s')
+        && !token.ends_with("ss")
+        && !token.ends_with("us");
+    if trim {
+        token[..token.len() - 1].to_string()
+    } else {
+        token
+    }
+}
+
+fn visit_tokens(text: &str, mut emit: impl FnMut(String)) {
+    for segment in text.split(|c: char| !c.is_alphanumeric()) {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.is_ascii() {
+            let bytes = segment.as_bytes();
+            let mut start = 0usize;
+            for i in 1..bytes.len() {
+                let prev = bytes[i - 1];
+                let curr = bytes[i];
+                let next = bytes.get(i + 1).copied();
+                let split_here = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase()
+                        && curr.is_ascii_uppercase()
+                        && next.is_some_and(|n| n.is_ascii_lowercase()));
+                if split_here {
+                    emit(normalize_token(&segment[start..i]));
+                    start = i;
+                }
+            }
+            emit(normalize_token(&segment[start..]));
+        } else {
+            emit(normalize_token(segment));
+        }
+    }
+}
+
+fn tokenize_into(text: &str, out: &mut HashSet<String>) {
+    visit_tokens(text, |tok| {
+        out.insert(tok);
+    });
+}
+
+fn tokenize_into_vec(text: &str, out: &mut Vec<String>) {
+    visit_tokens(text, |tok| {
+        out.push(tok);
+    });
 }
 
 fn tokenize(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(|token| {
-            let token = token.to_ascii_lowercase();
-            if token == "prs" {
-                return "pr".to_string();
-            }
-            let trim = token.len() > 3
-                && token.ends_with('s')
-                && !token.ends_with("ss")
-                && !token.ends_with("us");
-            if trim {
-                token[..token.len() - 1].to_string()
-            } else {
-                token
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    tokenize_into_vec(text, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -3241,5 +3379,67 @@ mod catalog_index_tests {
         assert!(js_index.contains("tools.github (10):"), "{js_index}");
         assert!(js_index.contains("tools.bulk (25):"), "{js_index}");
         assert!(!js_index.contains("repo: string"), "{js_index}");
+    }
+
+    #[test]
+    fn tool_def_mutating_serde_backwards_compat() {
+        let legacy = json!({
+            "op": "petstore_list_pets",
+            "command": "petstore list-pets",
+            "description": "List pets",
+            "params": []
+        });
+        let tool: ToolDef = serde_json::from_value(legacy).unwrap();
+        assert!(!tool.mutating);
+        let serialized = serde_json::to_value(&tool).unwrap();
+        assert!(serialized.get("mutating").is_none());
+
+        let mut mutating_tool = tool;
+        mutating_tool.mutating = true;
+        let serialized = serde_json::to_value(&mutating_tool).unwrap();
+        assert_eq!(serialized.get("mutating"), Some(&json!(true)));
+        assert!(compact_tool_line(&mutating_tool).contains("[write]"));
+    }
+
+    #[test]
+    fn search_catalog_scales_to_500_openapi_tools() {
+        let mut tools = Vec::with_capacity(500);
+        for i in 0..500 {
+            let domain = ["pets", "orders", "users", "billing", "inventory"][i % 5];
+            tools.push(ToolDef {
+                op: format!("api_get_{domain}_{i}"),
+                command: format!("api get-{domain}-{i}"),
+                description: format!("Fetch {domain} item #{i} (getItemDetails). Returns: id, name"),
+                params: vec![ToolParam {
+                    name: "item-id".to_string(),
+                    kind: "string".to_string(),
+                    required: true,
+                    desc: format!("camelCase identifier itemId for {domain}"),
+                    arg_name: "itemId".to_string(),
+                    raw_schema: None,
+                }],
+                example: format!("api get-{domain}-{i} --item-id \"1\""),
+                aliases: vec!["api".to_string(), domain.to_string(), "GET".to_string()],
+                mutating: false,
+            });
+        }
+        let catalog = Catalog { tools };
+
+        // Empty query returns top-8 + total_matches + namespace summary.
+        let empty = search_catalog(&catalog, "", false);
+        assert_eq!(empty["count"], 8);
+        assert_eq!(empty["total_matches"], 500);
+        assert!(empty["namespaces"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("api (500):")));
+
+        // Exact command match ranks #1.
+        let exact = search_catalog(&catalog, "api get-orders-421", false);
+        assert_eq!(exact["fallback"], false);
+        assert!(exact["matches"][0].as_str().unwrap().starts_with("api get-orders-421 "));
+
+        // camelCase query matches camelCase description/param tokens.
+        let camel = search_catalog(&catalog, "billing itemId", false);
+        assert_eq!(camel["fallback"], false);
+        assert_eq!(camel["count"], 8);
+        assert!(camel["matches"][0].as_str().unwrap().contains("billing"));
     }
 }
