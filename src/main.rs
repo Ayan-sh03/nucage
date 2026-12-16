@@ -15,7 +15,8 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(
     name = "nucage",
-    about = "Sandboxed Nushell Code Mode runtime + benchmark"
+    about = "Sandboxed Nushell Code Mode runtime + benchmark",
+    after_help = "Quick examples:\n  # Zero-config read-only REST (no OpenAPI spec needed):\n  nucage exec --allow-host api.openalex.org --timeout-secs 20 --audit \\\n    --script 'http get \"https://api.openalex.org/works?per-page=3\" | get results | select title cited_by_count'\n\n  # Preload local files safely as read-only $inputs.<name> (open stays blocked):\n  nucage exec --input data=@report.json --script '$inputs.data | first'\n\n  # OpenAPI (JSON/YAML) or lightweight \"type\": \"rest\" config:\n  nucage tools --openapi petstore.yaml --validate\n  nucage tools --upstreams examples/openapi-upstreams.json --example\n  nucage mcp --mode nu --upstreams examples/upstreams.json\n\nTips: `first` returns 1 record, `first N` returns a list of N; `par-each` defaults to 16 I/O threads."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,6 +44,9 @@ enum Cmd {
         json: bool,
     },
     /// Execute a Nushell script inside the sandbox and print compact JSON.
+    #[command(
+        after_help = "Examples:\n  nucage exec --allow-host api.github.com --audit --script 'http get \"https://api.github.com/repos/nushell/nushell\" | select full_name stargazers_count'\n  nucage exec --input rows=@data.csv --script '$inputs.rows | length'\n  nucage exec --openapi gh=spec.yaml --timeout-secs 20 --file query.nu\n\nNotes:\n  - Use --allow-host <HOST> for zero-config read-only `http get` (HTTP/2 + gzip, SSRF-protected).\n  - Use --input name=@file (JSON/YAML/CSV/text) for read-only `$inputs.<name>` without enabling `open`.\n  - `first` returns one record; `first N` returns a list of N records. `par-each` defaults to 16 I/O threads."
+    )]
     Exec {
         /// Script text. If omitted, --file or stdin is used.
         #[arg(long, conflicts_with = "file")]
@@ -79,6 +83,9 @@ enum Cmd {
         audit: bool,
     },
     /// Show the upstream tool catalog, optionally filtered by query.
+    #[command(
+        after_help = "Examples:\n  nucage tools --upstreams upstreams.json --validate\n  nucage tools --openapi petstore.yaml --example\n  nucage tools pr --upstreams upstreams.json\n\nUpstreams JSON supports \"type\": \"stdio\", \"http\" (MCP), \"openapi\" (JSON/YAML), and lightweight \"rest\" shorthand."
+    )]
     Tools {
         #[arg(default_value = "")]
         query: String,
@@ -102,6 +109,9 @@ enum Cmd {
         example: bool,
     },
     /// Serve the tools over MCP stdio.
+    #[command(
+        after_help = "Examples:\n  nucage mcp --mode nu --upstreams examples/upstreams.json\n  nucage mcp --mode nu --openapi petstore.yaml --timeout-secs 20\n  nucage mcp --mode nu --allow-host api.github.com"
+    )]
     Mcp {
         /// `direct` exposes all tools; `nu` exposes search_tools + execute_nu.
         #[arg(long, default_value = "direct")]

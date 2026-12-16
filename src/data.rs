@@ -2764,7 +2764,7 @@ pub fn load_tasks_for_suite(suite: Suite) -> Result<Vec<Task>> {
 pub const NU_CHEAT_SHEET: &str = "\
 Quote strings (\"acme/api\"); lists [\"a\" \"b\"], records {a: 1}, let x = (...), pipe | ($in).
 Batch: use par-each for independent API calls (default 10s timeout); each {|r| ...} | flatten.
-Verbs: where, select, get, reject, sort-by -r, first/last/take/skip, group-by, items, uniq-by, reduce, join, math, str, into, length.
+Verbs: where, select, get, reject, sort-by -r, first (1 item) / first N (list) / last / take / skip, group-by, items, uniq-by, reduce, join, math, str, into, length.
 where: bare column names (where draft == false) or closure (where {|r| $r.x > 1}); never $in inside where.
 Guards: if ($x | is-empty) { 0 } else { $x | math sum }; optional missing fields: $r.col? | default 0.
 Flags: camelCase query params map to --kebab-case (e.g. numericFilters -> --numeric-filters).
