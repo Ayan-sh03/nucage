@@ -1,5 +1,5 @@
 use crate::data::{Catalog, ToolDef, ToolParam};
-use crate::openapi::OpenApiResponse;
+use crate::openapi::{OpenApiResponse, SpecValidationReport, UpstreamAuditMeta};
 use anyhow::{Context, Result};
 use nu_protocol::{ListStream, PipelineData, Signals, Span, Value as NuValue};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool};
@@ -74,6 +74,7 @@ pub enum ServerConfig {
         headers: BTreeMap<String, String>,
     },
     OpenApi(crate::openapi::OpenApiConfig),
+    Rest(crate::openapi::RestConfig),
 }
 
 pub struct Upstreams {
@@ -95,6 +96,7 @@ enum UpstreamBackend {
 
 struct UpstreamServer {
     name: String,
+    audit_host: Option<String>,
     backend: UpstreamBackend,
 }
 
@@ -159,6 +161,80 @@ impl Upstreams {
         call_timeout: Duration,
     ) -> Result<(Self, Vec<String>)> {
         Self::connect_inner(config, call_timeout, true)
+    }
+
+    /// Validate all servers in an `UpstreamConfig` (OpenAPI, REST, HTTP, Stdio)
+    /// and return a structured report for `nucage tools --validate`.
+    pub fn validate_config(config: &UpstreamConfig) -> SpecValidationReport {
+        let max_bytes = configured_max_upstream_bytes();
+        let mut combined = SpecValidationReport::empty();
+        if config.servers.is_empty() {
+            combined.push_issue(
+                "warning",
+                "",
+                "servers",
+                "Upstream config defines no servers",
+                Some("Add at least one `openapi`, `rest`, `http`, or `stdio` server.".to_string()),
+            );
+            return combined;
+        }
+        for (name, server_config) in &config.servers {
+            match server_config {
+                ServerConfig::OpenApi(cfg) => {
+                    combined.merge(crate::openapi::validate_openapi_spec(name, cfg, max_bytes));
+                }
+                ServerConfig::Rest(cfg) => {
+                    combined.merge(crate::openapi::validate_rest_config(name, cfg));
+                }
+                ServerConfig::Stdio { command, .. } => {
+                    combined.servers_checked += 1;
+                    if command.is_empty() {
+                        combined.push_issue(
+                            "error",
+                            name,
+                            "command",
+                            "Stdio upstream `command` array is empty",
+                            Some("Provide the executable and arguments in `command`.".to_string()),
+                        );
+                    }
+                }
+                ServerConfig::Http { url, .. } => {
+                    combined.servers_checked += 1;
+                    let trimmed = url.trim();
+                    if trimmed.is_empty() {
+                        combined.push_issue(
+                            "error",
+                            name,
+                            "url",
+                            "HTTP MCP upstream `url` is empty",
+                            None,
+                        );
+                    } else if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+                        if !matches!(parsed.scheme(), "http" | "https") {
+                            combined.push_issue(
+                                "error",
+                                name,
+                                "url",
+                                format!(
+                                    "Unsupported HTTP MCP scheme `{}` (expected http or https)",
+                                    parsed.scheme()
+                                ),
+                                None,
+                            );
+                        }
+                    } else {
+                        combined.push_issue(
+                            "error",
+                            name,
+                            "url",
+                            format!("Invalid HTTP MCP URL `{trimmed}`"),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+        combined
     }
 
     fn ensure_runtime(&self) -> Result<&Runtime> {
@@ -255,10 +331,58 @@ impl Upstreams {
                     eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
                     upstreams.servers.push(UpstreamServer {
                         name,
+                        audit_host: None,
+                        backend: UpstreamBackend::OpenApi(compiled),
+                    });
+                }
+                ServerConfig::Rest(rest_cfg) => {
+                    let compiled_res = crate::openapi::CompiledOpenApi::compile_rest(
+                        &name,
+                        rest_cfg,
+                        call_timeout,
+                        max_bytes,
+                    );
+                    let compiled = match compiled_res {
+                        Ok(ok) => Arc::new(ok),
+                        Err(err) => {
+                            if resilient {
+                                eprintln!("[nucage] upstream `{name}` failed: {err:#}");
+                                errors.push(format!("{name}: {err:#}"));
+                                continue;
+                            }
+                            return Err(err)
+                                .with_context(|| format!("compiling REST upstream `{name}`"));
+                        }
+                    };
+
+                    let listed_count = compiled.tools().len();
+                    let server_index = upstreams.servers.len();
+                    upstreams.routes.reserve(listed_count);
+                    upstreams.catalog.tools.reserve(listed_count);
+                    for tool in compiled.tools() {
+                        upstreams.routes.insert(
+                            tool.op.clone(),
+                            Route {
+                                server: server_index,
+                                tool: tool.op.clone(),
+                            },
+                        );
+                        upstreams.catalog.tools.push(tool.clone());
+                    }
+                    eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
+                    upstreams.servers.push(UpstreamServer {
+                        name,
+                        audit_host: None,
                         backend: UpstreamBackend::OpenApi(compiled),
                     });
                 }
                 ServerConfig::Stdio { .. } | ServerConfig::Http { .. } => {
+                    let audit_host = match &server_config {
+                        ServerConfig::Http { url, .. } => reqwest::Url::parse(url.trim())
+                            .ok()
+                            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())),
+                        _ => None,
+                    };
                     let runtime = upstreams.ensure_runtime()?;
                     let result = connect_and_list(
                         runtime,
@@ -298,6 +422,7 @@ impl Upstreams {
                     eprintln!("[nucage] upstream `{name}` connected ({listed_count} tools)");
                     upstreams.servers.push(UpstreamServer {
                         name,
+                        audit_host,
                         backend: UpstreamBackend::Mcp { client, child },
                     });
                 }
@@ -343,25 +468,53 @@ impl Upstreams {
 
         let server_name = server.name.clone();
         let tool_name = route.tool.clone();
-        let timeout = self.call_timeout;
         let max_bytes = self.max_bytes;
+        let timeout = match &server.backend {
+            UpstreamBackend::OpenApi(compiled) => compiled.call_timeout(),
+            UpstreamBackend::Mcp { .. } => self.call_timeout,
+        };
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = match &server.backend {
             UpstreamBackend::Mcp { client, .. } => {
                 let params = CallToolRequestParams::new(tool_name.clone()).with_arguments(args);
                 let peer = client.peer().clone();
+                let audit_host = server.audit_host.clone();
                 runtime.spawn(async move {
                     let outcome =
                         match tokio::time::timeout(timeout, peer.call_tool(params)).await {
-                            Ok(Ok(result)) => mcp_result_to_json(result, max_bytes),
-                            Ok(Err(e)) => Err(format!(
-                                "upstream `{server_name}` tool `{tool_name}` failed: {e}"
-                            )),
-                            Err(_) => Err(format!(
-                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
-                                format_duration(timeout)
-                            )),
+                            Ok(Ok(result)) => {
+                                let res = mcp_result_to_json(result, max_bytes);
+                                let bytes = res
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|v| serde_json::to_vec(v).ok())
+                                    .map(|b| b.len())
+                                    .unwrap_or(0);
+                                (
+                                    res,
+                                    Some(UpstreamAuditMeta {
+                                        host: audit_host,
+                                        response_bytes: bytes,
+                                    }),
+                                )
+                            }
+                            Ok(Err(e)) => (
+                                Err(format!(
+                                    "upstream `{server_name}` tool `{tool_name}` failed: {e}"
+                                )),
+                                Some(UpstreamAuditMeta {
+                                    host: audit_host,
+                                    response_bytes: 0,
+                                }),
+                            ),
+                            Err(_) => (
+                                Err(format!(
+                                    "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                    format_duration(timeout)
+                                )),
+                                None,
+                            ),
                         };
                     let _ = tx.send(outcome);
                 })
@@ -371,15 +524,18 @@ impl Upstreams {
                 runtime.spawn(async move {
                     let outcome = match tokio::time::timeout(
                         timeout,
-                        compiled.call_owned(&tool_name, args),
+                        compiled.call_owned_audited(&tool_name, args),
                     )
                     .await
                     {
                         Ok(res) => res,
-                        Err(_) => Err(format!(
-                            "upstream `{server_name}` tool `{tool_name}` timed out after {}",
-                            format_duration(timeout)
-                        )),
+                        Err(_) => (
+                            Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                format_duration(timeout)
+                            )),
+                            None,
+                        ),
                     };
                     let _ = tx.send(outcome);
                 })
@@ -388,7 +544,15 @@ impl Upstreams {
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
         match rx.recv_timeout(outer_timeout) {
-            Ok(outcome) => outcome,
+            Ok((outcome, audit)) => {
+                if let Some(meta) = audit {
+                    crate::sandbox::record_upstream_audit(
+                        meta.host.as_deref(),
+                        meta.response_bytes,
+                    );
+                }
+                outcome
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 handle.abort();
                 Err(format!(
@@ -432,25 +596,56 @@ impl Upstreams {
 
         let server_name = server.name.clone();
         let tool_name = route.tool.clone();
-        let timeout = self.call_timeout;
         let max_bytes = self.max_bytes;
+        let timeout = match &server.backend {
+            UpstreamBackend::OpenApi(compiled) => compiled.call_timeout(),
+            UpstreamBackend::Mcp { .. } => self.call_timeout,
+        };
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = match &server.backend {
             UpstreamBackend::Mcp { client, .. } => {
                 let params = CallToolRequestParams::new(tool_name.clone()).with_arguments(args);
                 let peer = client.peer().clone();
+                let audit_host = server.audit_host.clone();
                 runtime.spawn(async move {
                     let outcome =
                         match tokio::time::timeout(timeout, peer.call_tool(params)).await {
-                            Ok(Ok(result)) => mcp_result_to_raw(result, max_bytes),
-                            Ok(Err(e)) => Err(format!(
-                                "upstream `{server_name}` tool `{tool_name}` failed: {e}"
-                            )),
-                            Err(_) => Err(format!(
-                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
-                                format_duration(timeout)
-                            )),
+                            Ok(Ok(result)) => {
+                                let res = mcp_result_to_raw(result, max_bytes);
+                                let bytes = match &res {
+                                    Ok(RawUpstreamOutcome::Empty) => 0,
+                                    Ok(RawUpstreamOutcome::JsonBytes(b)) => b.len(),
+                                    Ok(RawUpstreamOutcome::Text(s)) => s.len(),
+                                    Ok(RawUpstreamOutcome::JsonValue(v)) => {
+                                        serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+                                    }
+                                    Err(_) => 0,
+                                };
+                                (
+                                    res,
+                                    Some(UpstreamAuditMeta {
+                                        host: audit_host,
+                                        response_bytes: bytes,
+                                    }),
+                                )
+                            }
+                            Ok(Err(e)) => (
+                                Err(format!(
+                                    "upstream `{server_name}` tool `{tool_name}` failed: {e}"
+                                )),
+                                Some(UpstreamAuditMeta {
+                                    host: audit_host,
+                                    response_bytes: 0,
+                                }),
+                            ),
+                            Err(_) => (
+                                Err(format!(
+                                    "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                    format_duration(timeout)
+                                )),
+                                None,
+                            ),
                         };
                     let _ = tx.send(outcome);
                 })
@@ -460,20 +655,27 @@ impl Upstreams {
                 runtime.spawn(async move {
                     let outcome = match tokio::time::timeout(
                         timeout,
-                        compiled.call_raw(&tool_name, args),
+                        compiled.call_raw_audited(&tool_name, args),
                     )
                     .await
                     {
-                        Ok(Ok(OpenApiResponse::Empty)) => Ok(RawUpstreamOutcome::Empty),
-                        Ok(Ok(OpenApiResponse::JsonBytes(bytes))) => {
-                            Ok(RawUpstreamOutcome::JsonBytes(bytes))
+                        Ok((Ok(OpenApiResponse::Empty), audit)) => {
+                            (Ok(RawUpstreamOutcome::Empty), audit)
                         }
-                        Ok(Ok(OpenApiResponse::Text(text))) => Ok(RawUpstreamOutcome::Text(text)),
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(format!(
-                            "upstream `{server_name}` tool `{tool_name}` timed out after {}",
-                            format_duration(timeout)
-                        )),
+                        Ok((Ok(OpenApiResponse::JsonBytes(bytes)), audit)) => {
+                            (Ok(RawUpstreamOutcome::JsonBytes(bytes)), audit)
+                        }
+                        Ok((Ok(OpenApiResponse::Text(text)), audit)) => {
+                            (Ok(RawUpstreamOutcome::Text(text)), audit)
+                        }
+                        Ok((Err(err), audit)) => (Err(err), audit),
+                        Err(_) => (
+                            Err(format!(
+                                "upstream `{server_name}` tool `{tool_name}` timed out after {}",
+                                format_duration(timeout)
+                            )),
+                            None,
+                        ),
                     };
                     let _ = tx.send(outcome);
                 })
@@ -481,8 +683,8 @@ impl Upstreams {
         };
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
-        let raw_outcome = match rx.recv_timeout(outer_timeout) {
-            Ok(outcome) => outcome?,
+        let (raw_res, audit) = match rx.recv_timeout(outer_timeout) {
+            Ok(pair) => pair,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 handle.abort();
                 return Err(format!(
@@ -499,6 +701,11 @@ impl Upstreams {
                 ));
             }
         };
+
+        if let Some(meta) = audit {
+            crate::sandbox::record_upstream_audit(meta.host.as_deref(), meta.response_bytes);
+        }
+        let raw_outcome = raw_res?;
 
         match raw_outcome {
             RawUpstreamOutcome::Empty => Ok(PipelineData::value(NuValue::nothing(span), None)),
@@ -910,8 +1117,8 @@ async fn connect_one(
             let client = ().serve(transport).await?;
             Ok((client, None))
         }
-        ServerConfig::OpenApi(_) => {
-            anyhow::bail!("internal error: OpenAPI upstream dispatched through MCP connector")
+        ServerConfig::OpenApi(_) | ServerConfig::Rest(_) => {
+            anyhow::bail!("internal error: OpenAPI/REST upstream dispatched through MCP connector")
         }
     }
 }
@@ -1673,5 +1880,45 @@ mod tests {
         cfg.merge_openapi_specs(&["petstore.yaml".to_string(), "gh=spec.json".to_string()], true);
         assert!(cfg.servers.contains_key("petstore_2"));
         assert!(cfg.servers.contains_key("gh"));
+    }
+
+    #[test]
+    fn deserialize_rest_server_config_and_validate() {
+        let json_cfg = r#"{
+            "servers": {
+                "hn": {
+                    "type": "rest",
+                    "base_url": "https://hn.algolia.com/api/v1",
+                    "max_concurrency": 4,
+                    "max_retries": 2,
+                    "timeout_ms": 3000,
+                    "endpoints": {
+                        "search": "GET /search?query!&numericFilters&hitsPerPage:int",
+                        "create": "POST /items"
+                    }
+                }
+            }
+        }"#;
+        let cfg: UpstreamConfig = serde_json::from_str(json_cfg).unwrap();
+        match cfg.servers.get("hn") {
+            Some(ServerConfig::Rest(rest)) => {
+                assert!(rest.read_only);
+                assert_eq!(rest.max_concurrency, Some(4));
+                assert_eq!(rest.max_retries, Some(2));
+                assert_eq!(rest.timeout_ms, Some(3000));
+                assert_eq!(rest.endpoints.len(), 2);
+            }
+            other => panic!("expected Rest, got {other:?}"),
+        }
+
+        let report = Upstreams::validate_config(&cfg);
+        assert!(report.valid);
+        assert_eq!(report.servers_checked, 1);
+        assert_eq!(report.total_tools, 1);
+        assert_eq!(report.filtered_write_ops, 1);
+        assert!(report
+            .camel_case_flags
+            .iter()
+            .any(|m| m.param == "numericFilters" && m.flag == "--numeric-filters"));
     }
 }

@@ -1,6 +1,10 @@
 use crate::data::{ToolDef, ToolParam};
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, LOCATION};
+use flate2::read::GzDecoder;
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE,
+    LOCATION,
+};
 use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,9 +14,13 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 
+pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
+pub const DEFAULT_MAX_RETRIES: usize = 1;
+const MAX_AUTO_RETRY_WAIT_SECS: u64 = 3;
 const MAX_REF_DEPTH: usize = 16;
 const MAX_REDIRECTS: usize = 3;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
@@ -57,6 +65,15 @@ pub struct OpenApiConfig {
     /// also enabled when `NUCAGE_ALLOW_PRIVATE_NET=1`).
     #[serde(default)]
     pub allow_private_net: bool,
+    /// Optional per-request HTTP timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Maximum concurrent in-flight HTTP requests to this server (default `8`).
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    /// Maximum automatic retries on short rate limits for idempotent `GET`/`HEAD` (default `1`).
+    #[serde(default)]
+    pub max_retries: Option<usize>,
 }
 
 impl OpenApiConfig {
@@ -71,8 +88,44 @@ impl OpenApiConfig {
             include_tags: Vec::new(),
             include_paths: Vec::new(),
             allow_private_net: false,
+            timeout_ms: None,
+            max_concurrency: None,
+            max_retries: None,
         }
     }
+}
+
+/// Lightweight shorthand configuration for REST APIs without a full OpenAPI document.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestConfig {
+    /// Base URL for all endpoints (`http://` or `https://`).
+    pub base_url: String,
+    /// Static HTTP headers sent with every request; supports `${ENV_VAR}` host-side interpolation.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Defaults to `true`: exposes only `GET` and `HEAD` endpoints unless
+    /// `read_only: false` or `allow_methods` is non-empty.
+    #[serde(default = "default_read_only")]
+    pub read_only: bool,
+    /// Explicit HTTP method allowlist (case-insensitive, e.g. `["GET", "POST"]`).
+    /// When non-empty, overrides `read_only`.
+    #[serde(default)]
+    pub allow_methods: Vec<String>,
+    /// Allow connecting to private/loopback/link-local IPs (default `false`;
+    /// also enabled when `NUCAGE_ALLOW_PRIVATE_NET=1`).
+    #[serde(default)]
+    pub allow_private_net: bool,
+    /// Optional per-request HTTP timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Maximum concurrent in-flight HTTP requests to this server (default `8`).
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    /// Maximum automatic retries on short rate limits for idempotent `GET`/`HEAD` (default `1`).
+    #[serde(default)]
+    pub max_retries: Option<usize>,
+    /// Compact endpoint map: `"search": "GET /search?query&tags&numericFilters&hitsPerPage:int"`.
+    pub endpoints: BTreeMap<String, String>,
 }
 
 /// Interpolate `${ENV_VAR}` placeholders in header values on the host side and collect
@@ -209,9 +262,17 @@ pub enum OpenApiResponse {
     Text(String),
 }
 
+/// Audit metadata captured from an upstream HTTP call so callers can record
+/// telemetry synchronously on the originating Nushell/Rayon thread.
+#[derive(Debug, Clone)]
+pub(crate) struct UpstreamAuditMeta {
+    pub host: Option<String>,
+    pub response_bytes: usize,
+}
+
 type DnsCache = RwLock<HashMap<(String, u16), (Instant, Vec<SocketAddr>)>>;
 
-/// Compiled OpenAPI 3.0 / 3.1 service ready for fast, concurrent HTTP execution.
+/// Compiled OpenAPI 3.0 / 3.1 (or lightweight REST) service ready for fast, concurrent HTTP execution.
 pub struct CompiledOpenApi {
     server_name: String,
     base_url: String,
@@ -223,6 +284,8 @@ pub struct CompiledOpenApi {
     allow_private_net: bool,
     call_timeout: Duration,
     max_bytes: usize,
+    semaphore: Arc<Semaphore>,
+    max_retries: usize,
     tools: Vec<ToolDef>,
     ops: HashMap<String, CompiledOp>,
 }
@@ -304,6 +367,21 @@ pub fn is_remote_spec(spec: &str) -> bool {
     trimmed.starts_with("http://") || trimmed.starts_with("https://")
 }
 
+fn effective_timeout(default: Duration, override_ms: Option<u64>) -> Duration {
+    override_ms
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
+fn effective_max_concurrency(override_val: Option<usize>) -> usize {
+    override_val.unwrap_or(DEFAULT_MAX_CONCURRENCY).max(1)
+}
+
+fn effective_max_retries(override_val: Option<usize>) -> usize {
+    override_val.unwrap_or(DEFAULT_MAX_RETRIES)
+}
+
 impl CompiledOpenApi {
     /// Synchronously compile a local OpenAPI file spec without requiring a Tokio runtime.
     pub fn compile_local(
@@ -312,6 +390,10 @@ impl CompiledOpenApi {
         call_timeout: Duration,
         max_bytes: usize,
     ) -> Result<Self> {
+        let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
+        let max_concurrency = effective_max_concurrency(config.max_concurrency);
+        let max_retries = effective_max_retries(config.max_retries);
+
         let server_cmd = sanitize_server_name(server_name);
         let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
         let static_headers = compile_static_headers(&resolved_headers)
@@ -355,6 +437,8 @@ impl CompiledOpenApi {
                             allow_private_net: config.allow_private_net,
                             call_timeout,
                             max_bytes,
+                            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+                            max_retries,
                             tools: cached.tools,
                             ops,
                         });
@@ -390,6 +474,54 @@ impl CompiledOpenApi {
             allow_private_net: config.allow_private_net,
             call_timeout,
             max_bytes,
+            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            max_retries,
+            tools,
+            ops,
+        })
+    }
+
+    /// Synchronously compile a lightweight `"type": "rest"` shorthand configuration into
+    /// a `CompiledOpenApi` service, inheriting full SSRF, dot-segment, redaction, rate-limit,
+    /// concurrency cap, and zero-DOM streaming support.
+    pub fn compile_rest(
+        server_name: &str,
+        config: &RestConfig,
+        call_timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
+        let max_concurrency = effective_max_concurrency(config.max_concurrency);
+        let max_retries = effective_max_retries(config.max_retries);
+
+        let base_url = config.base_url.trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            bail!("REST upstream `{server_name}` base_url is empty");
+        }
+        validate_base_url_scheme(&base_url)?;
+
+        let server_cmd = sanitize_server_name(server_name);
+        let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
+        let static_headers = compile_static_headers(&resolved_headers)
+            .map_err(|e| anyhow!("{}", redact_secrets(&e.to_string(), &secrets)))?;
+        let (same_origin_headers, cross_origin_headers) = build_static_header_maps(&static_headers);
+
+        let (tools, routes) = compile_rest_endpoints(&server_cmd, config)?;
+        let ops = materialize_routes(routes)?;
+
+        Ok(Self {
+            server_name: server_name.to_string(),
+            base_url,
+            client: OnceLock::new(),
+            same_origin_headers,
+            cross_origin_headers,
+            dns_cache: RwLock::new(HashMap::new()),
+            secrets,
+            allow_private_net: config.allow_private_net,
+            call_timeout,
+            max_bytes,
+            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            max_retries,
             tools,
             ops,
         })
@@ -410,6 +542,10 @@ impl CompiledOpenApi {
         if !is_remote_spec(trimmed_spec) {
             return Self::compile_local(server_name, config, call_timeout, max_bytes);
         }
+
+        let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
+        let max_concurrency = effective_max_concurrency(config.max_concurrency);
+        let max_retries = effective_max_retries(config.max_retries);
 
         let server_cmd = sanitize_server_name(server_name);
         let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
@@ -455,6 +591,8 @@ impl CompiledOpenApi {
                             allow_private_net: config.allow_private_net,
                             call_timeout,
                             max_bytes,
+                            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+                            max_retries,
                             tools: cached.tools,
                             ops,
                         });
@@ -495,6 +633,8 @@ impl CompiledOpenApi {
             allow_private_net: config.allow_private_net,
             call_timeout,
             max_bytes,
+            semaphore: Arc::new(Semaphore::new(max_concurrency)),
+            max_retries,
             tools,
             ops,
         })
@@ -509,6 +649,11 @@ impl CompiledOpenApi {
         Ok(self.client.get().expect("client initialized"))
     }
 
+    /// Per-call timeout configured for this upstream service.
+    pub fn call_timeout(&self) -> Duration {
+        self.call_timeout
+    }
+
     /// Compiled Nushell tool definitions for this OpenAPI service.
     pub fn tools(&self) -> &[ToolDef] {
         &self.tools
@@ -521,53 +666,96 @@ impl CompiledOpenApi {
         op: &str,
         args: Map<String, Value>,
     ) -> Result<OpenApiResponse, String> {
+        let (res, _audit) = self.call_raw_audited(op, args).await;
+        res
+    }
+
+    /// Internal variant that also returns audit metadata (host + response bytes)
+    /// so `Upstreams` can record telemetry synchronously on the calling thread.
+    pub(crate) async fn call_raw_audited(
+        &self,
+        op: &str,
+        args: Map<String, Value>,
+    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
         let Some(compiled) = self.ops.get(op) else {
-            return Err(format!(
-                "unknown OpenAPI operation `{op}` on server `{}`",
-                self.server_name
-            ));
+            return (
+                Err(format!(
+                    "unknown OpenAPI operation `{op}` on server `{}`",
+                    self.server_name
+                )),
+                None,
+            );
         };
 
         let allow_private = effective_allow_private_net(self.allow_private_net);
-        let url = self
+        let url = match self
             .build_request_url(compiled, &args)
-            .map_err(|e| redact_secrets(&e, &self.secrets))?;
-        let extra_headers = self
+            .map_err(|e| redact_secrets(&e, &self.secrets))
+        {
+            Ok(u) => u,
+            Err(e) => return (Err(e), None),
+        };
+        let extra_headers = match self
             .build_operation_headers(compiled, &args)
-            .map_err(|e| redact_secrets(&e, &self.secrets))?;
-        let body_bytes = self
+            .map_err(|e| redact_secrets(&e, &self.secrets))
+        {
+            Ok(h) => h,
+            Err(e) => return (Err(e), None),
+        };
+        let body_bytes = match self
             .build_request_body(compiled, &args)
-            .map_err(|e| redact_secrets(&e, &self.secrets))?;
+            .map_err(|e| redact_secrets(&e, &self.secrets))
+        {
+            Ok(b) => b,
+            Err(e) => return (Err(e), None),
+        };
 
+        let deadline = Instant::now() + self.call_timeout;
         let exec_fut = self.execute_http_raw(
             compiled.method.clone(),
             url,
             extra_headers,
             body_bytes,
             allow_private,
+            deadline,
         );
 
         match tokio::time::timeout(self.call_timeout, exec_fut).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(err)) => Err(redact_secrets(&err, &self.secrets)),
-            Err(_) => Err(format!(
-                "OpenAPI `{}` operation `{op}` timed out after {}",
-                self.server_name,
-                format_duration(self.call_timeout)
-            )),
+            Ok((Ok(resp), audit)) => (Ok(resp), audit),
+            Ok((Err(err), audit)) => (Err(redact_secrets(&err, &self.secrets)), audit),
+            Err(_) => (
+                Err(format!(
+                    "OpenAPI `{}` operation `{op}` timed out after {}",
+                    self.server_name,
+                    format_duration(self.call_timeout)
+                )),
+                None,
+            ),
         }
     }
 
     /// Execute a compiled OpenAPI operation with owned JSON arguments.
     pub async fn call_owned(&self, op: &str, args: Map<String, Value>) -> Result<Value, String> {
-        match self.call_raw(op, args).await? {
-            OpenApiResponse::Empty => Ok(Value::Null),
-            OpenApiResponse::Text(text) => Ok(Value::String(text)),
-            OpenApiResponse::JsonBytes(raw) => match serde_json::from_slice::<Value>(&raw) {
+        let (res, _audit) = self.call_owned_audited(op, args).await;
+        res
+    }
+
+    pub(crate) async fn call_owned_audited(
+        &self,
+        op: &str,
+        args: Map<String, Value>,
+    ) -> (Result<Value, String>, Option<UpstreamAuditMeta>) {
+        let (raw_res, audit) = self.call_raw_audited(op, args).await;
+        let val_res = match raw_res {
+            Ok(OpenApiResponse::Empty) => Ok(Value::Null),
+            Ok(OpenApiResponse::Text(text)) => Ok(Value::String(text)),
+            Ok(OpenApiResponse::JsonBytes(raw)) => match serde_json::from_slice::<Value>(&raw) {
                 Ok(val) => Ok(val),
                 Err(_) => Ok(Value::String(String::from_utf8_lossy(&raw).into_owned())),
             },
-        }
+            Err(e) => Err(e),
+        };
+        (val_res, audit)
     }
 
     fn build_request_url(
@@ -755,108 +943,808 @@ impl CompiledOpenApi {
 
     async fn execute_http_raw(
         &self,
-        mut method: Method,
-        mut url: Url,
+        orig_method: Method,
+        orig_url: Url,
         extra_headers: Vec<(HeaderName, HeaderValue)>,
-        mut body: Option<Vec<u8>>,
+        orig_body: Option<Vec<u8>>,
         allow_private: bool,
-    ) -> Result<OpenApiResponse, String> {
-        let client = self.http_client()?;
-        let initial_origin = url_origin_key(&url);
+        deadline: Instant,
+    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
+        let client = match self.http_client() {
+            Ok(c) => c,
+            Err(e) => return (Err(e), None),
+        };
+        let idempotent = matches!(orig_method, Method::GET | Method::HEAD);
+        let mut retries_used = 0usize;
+
+        'retry: loop {
+            let mut method = orig_method.clone();
+            let mut url = orig_url.clone();
+            let mut body = orig_body.clone();
+            let initial_origin = url_origin_key(&url);
+            let mut hops = 0usize;
+
+            let permit = match self.semaphore.acquire().await {
+                Ok(p) => p,
+                Err(_) => return (Err("HTTP concurrency semaphore closed".to_string()), None),
+            };
+
+            loop {
+                if let Err(e) =
+                    validate_url_ssrf_cached(&url, allow_private, hops > 0, Some(&self.dns_cache))
+                        .await
+                {
+                    return (Err(e), None);
+                }
+
+                let same_origin = url_origin_key(&url) == initial_origin;
+                let mut headers = if same_origin {
+                    self.same_origin_headers.clone()
+                } else {
+                    self.cross_origin_headers.clone()
+                };
+                if same_origin && !extra_headers.is_empty() {
+                    for (name, val) in &extra_headers {
+                        headers.insert(name.clone(), val.clone());
+                    }
+                }
+                if body.is_some() && !headers.contains_key(CONTENT_TYPE) {
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                }
+
+                let mut req = client.request(method.clone(), url.clone()).headers(headers);
+                if let Some(ref payload) = body {
+                    req = req.body(payload.clone());
+                }
+
+                let req_host = url.host_str().map(|h| h.to_ascii_lowercase());
+                let mut resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return (
+                            Err(format!(
+                                "HTTP {} {} failed: {e}",
+                                method,
+                                strip_url_query(&url)
+                            )),
+                            None,
+                        );
+                    }
+                };
+
+                let status = resp.status();
+
+                if status.is_redirection() {
+                    let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+                    else {
+                        return (
+                            Err(format!(
+                                "HTTP {}: redirect without Location header",
+                                status.as_u16()
+                            )),
+                            Some(UpstreamAuditMeta {
+                                host: req_host,
+                                response_bytes: 0,
+                            }),
+                        );
+                    };
+                    if hops >= MAX_REDIRECTS {
+                        return (
+                            Err(format!(
+                                "HTTP {}: exceeded max redirects ({MAX_REDIRECTS})",
+                                status.as_u16()
+                            )),
+                            Some(UpstreamAuditMeta {
+                                host: req_host,
+                                response_bytes: 0,
+                            }),
+                        );
+                    }
+                    let next_url = match url.join(loc) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            return (
+                                Err(format!("invalid redirect Location `{loc}`: {e}")),
+                                Some(UpstreamAuditMeta {
+                                    host: req_host,
+                                    response_bytes: 0,
+                                }),
+                            );
+                        }
+                    };
+                    // Validate redirect target immediately (always bypasses DNS cache; blocks SSRF 302 -> private/metadata IP).
+                    if let Err(e) = validate_url_ssrf_cached(&next_url, allow_private, true, None).await {
+                        return (Err(e), None);
+                    }
+
+                    if status == StatusCode::SEE_OTHER
+                        || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
+                            && method == Method::POST)
+                    {
+                        method = Method::GET;
+                        body = None;
+                    }
+                    url = next_url;
+                    hops += 1;
+                    continue;
+                }
+
+                if !status.is_success() {
+                    let rl_headers = parse_rate_limit_headers(resp.headers());
+                    let snippet = read_error_snippet(&mut resp, MAX_ERROR_BODY_BYTES).await;
+                    let resp_bytes = snippet.len();
+
+                    if is_rate_limited_response(status, &rl_headers, &snippet) {
+                        let wait_secs = rl_headers.reset_in_secs.unwrap_or(1);
+                        let wait_dur = retry_sleep_duration(wait_secs);
+                        if idempotent
+                            && retries_used < self.max_retries
+                            && wait_secs <= MAX_AUTO_RETRY_WAIT_SECS
+                            && Instant::now() + wait_dur + Duration::from_millis(100) < deadline
+                        {
+                            drop(permit);
+                            tokio::time::sleep(wait_dur).await;
+                            retries_used += 1;
+                            continue 'retry;
+                        }
+                        return (
+                            Err(format_rate_limited_error(
+                                &self.server_name,
+                                status.as_u16(),
+                                rl_headers.reset_in_secs,
+                                rl_headers.remaining,
+                            )),
+                            Some(UpstreamAuditMeta {
+                                host: req_host,
+                                response_bytes: resp_bytes,
+                            }),
+                        );
+                    }
+
+                    let clean = redact_secrets(&snippet, &self.secrets);
+                    return (
+                        Err(if clean.is_empty() {
+                            format!("HTTP {}", status.as_u16())
+                        } else {
+                            format!("HTTP {}: {}", status.as_u16(), clean)
+                        }),
+                        Some(UpstreamAuditMeta {
+                            host: req_host,
+                            response_bytes: resp_bytes,
+                        }),
+                    );
+                }
+
+                if status == StatusCode::NO_CONTENT || method == Method::HEAD {
+                    return (
+                        Ok(OpenApiResponse::Empty),
+                        Some(UpstreamAuditMeta {
+                            host: req_host,
+                            response_bytes: 0,
+                        }),
+                    );
+                }
+
+                let raw = match read_response_bounded(&mut resp, self.max_bytes).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        return (
+                            Err(e),
+                            Some(UpstreamAuditMeta {
+                                host: req_host,
+                                response_bytes: 0,
+                            }),
+                        );
+                    }
+                };
+                let resp_bytes = raw.len();
+                let audit = Some(UpstreamAuditMeta {
+                    host: req_host,
+                    response_bytes: resp_bytes,
+                });
+                return (Ok(classify_raw_response(raw)), audit);
+            }
+        }
+    }
+}
+
+fn classify_raw_response(raw: Vec<u8>) -> OpenApiResponse {
+    let first_non_ws = raw.iter().position(|b| !b.is_ascii_whitespace());
+    let Some(first_idx) = first_non_ws else {
+        return OpenApiResponse::Empty;
+    };
+    let first_byte = raw[first_idx];
+    if matches!(
+        first_byte,
+        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+    ) {
+        return OpenApiResponse::JsonBytes(raw);
+    }
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    OpenApiResponse::Text(text)
+}
+
+// ---------------------------------------------------------------------------
+// Rate-limit detection, header parsing & structured errors
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RateLimitHeaders {
+    retry_after_secs: Option<u64>,
+    reset_in_secs: Option<u64>,
+    remaining: Option<u64>,
+}
+
+fn parse_rate_limit_headers(headers: &HeaderMap) -> RateLimitHeaders {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    parse_rate_limit_headers_at(headers, now_secs)
+}
+
+fn parse_rate_limit_headers_at(headers: &HeaderMap, now_secs: u64) -> RateLimitHeaders {
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let retry_after_secs = headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_retry_after_secs(s, now_secs));
+
+    let reset_delta = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|reset_ts| reset_ts.saturating_sub(now_secs));
+
+    let reset_in_secs = retry_after_secs.or(reset_delta);
+    RateLimitHeaders {
+        retry_after_secs,
+        reset_in_secs,
+        remaining,
+    }
+}
+
+fn is_rate_limited_response(
+    status: StatusCode,
+    rl: &RateLimitHeaders,
+    body_snippet: &str,
+) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status == StatusCode::FORBIDDEN {
+        if rl.remaining == Some(0) || rl.retry_after_secs.is_some() {
+            return true;
+        }
+        let lower = body_snippet.to_ascii_lowercase();
+        if lower.contains("rate limit") || lower.contains("ratelimit") {
+            return true;
+        }
+    }
+    false
+}
+
+fn retry_sleep_duration(wait_secs: u64) -> Duration {
+    if wait_secs == 0 {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(wait_secs)
+    }
+}
+
+fn format_rate_limited_error(
+    upstream: &str,
+    status: u16,
+    reset_in_secs: Option<u64>,
+    remaining: Option<u64>,
+) -> String {
+    serde_json::json!({
+        "kind": "rate_limited",
+        "upstream": upstream,
+        "status": status,
+        "reset_in_secs": reset_in_secs,
+        "remaining": remaining,
+        "hint": "Set an auth token header (e.g. Authorization: Bearer ${TOKEN}) or wait before retrying."
+    })
+    .to_string()
+}
+
+fn parse_retry_after_secs(raw: &str, now_secs: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    let target_unix = parse_http_date_unix_secs(trimmed)?;
+    Some(target_unix.saturating_sub(now_secs))
+}
+
+/// Parse RFC 7231 IMF-fixdate (e.g. `"Wed, 21 Oct 2015 07:28:00 GMT"`) into Unix seconds.
+fn parse_http_date_unix_secs(s: &str) -> Option<u64> {
+    let rest = s.split_once(',').map(|(_, r)| r.trim()).unwrap_or(s.trim());
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month: u32 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let mut hms = parts[3].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in host-allowlisted `http get` client (`HostHttpClient`)
+// ---------------------------------------------------------------------------
+
+fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    let res = RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("building shared HTTP runtime: {e}"))
+    });
+    match res {
+        Ok(rt) => Ok(rt),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum AllowedHostRule {
+    HostOnly(String),
+    HostPort(String, u16),
+}
+
+impl AllowedHostRule {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("://") {
+            let parsed = Url::parse(trimmed).ok()?;
+            let host = unbracket_host(parsed.host_str()?).to_ascii_lowercase();
+            return match parsed.port() {
+                Some(port) => Some(Self::HostPort(host, port)),
+                None => Some(Self::HostOnly(host)),
+            };
+        }
+        if let Some(after_open) = trimmed.strip_prefix('[') {
+            if let Some((ip_part, rest)) = after_open.split_once(']') {
+                let host = ip_part.trim().to_ascii_lowercase();
+                if host.is_empty() {
+                    return None;
+                }
+                if let Some(port_str) = rest.strip_prefix(':') {
+                    let port: u16 = port_str.parse().ok()?;
+                    return Some(Self::HostPort(host, port));
+                }
+                return Some(Self::HostOnly(host));
+            }
+        }
+        // Bare IPv6 address (contains multiple colons) has no port.
+        if trimmed.matches(':').count() > 1 {
+            return Some(Self::HostOnly(trimmed.to_ascii_lowercase()));
+        }
+        if let Some((h, p)) = trimmed.split_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                let host = h.trim().to_ascii_lowercase();
+                if !host.is_empty() {
+                    return Some(Self::HostPort(host, port));
+                }
+            }
+        }
+        Some(Self::HostOnly(trimmed.to_ascii_lowercase()))
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        let Some(raw_host) = url.host_str() else {
+            return false;
+        };
+        let host = unbracket_host(raw_host).to_ascii_lowercase();
+        match self {
+            Self::HostOnly(allowed) => host == *allowed,
+            Self::HostPort(allowed, port) => {
+                host == *allowed && url.port_or_known_default() == Some(*port)
+            }
+        }
+    }
+}
+
+fn unbracket_host(raw_host: &str) -> &str {
+    raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+}
+
+/// Opt-in host-allowlisted `http get` client with SSRF protection, redirect validation,
+/// per-host concurrency semaphore, bounded streaming reads, rate-limit handling, and audit hooks.
+pub struct HostHttpClient {
+    allowed_hosts: Arc<Vec<AllowedHostRule>>,
+    allow_private_net: bool,
+    timeout: Duration,
+    max_bytes: usize,
+    max_concurrency: usize,
+    max_retries: usize,
+    client: reqwest::Client,
+    dns_cache: Arc<DnsCache>,
+    host_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+impl HostHttpClient {
+    pub fn new(
+        allowed_hosts: Vec<String>,
+        allow_private_net: bool,
+        timeout: Duration,
+        max_bytes: usize,
+        max_concurrency: usize,
+    ) -> Result<Self> {
+        let rules: Vec<AllowedHostRule> = allowed_hosts
+            .iter()
+            .filter_map(|h| AllowedHostRule::parse(h))
+            .collect();
+        let client = build_http_client(timeout)?;
+        Ok(Self {
+            allowed_hosts: Arc::new(rules),
+            allow_private_net,
+            timeout,
+            max_bytes,
+            max_concurrency: max_concurrency.max(1),
+            max_retries: DEFAULT_MAX_RETRIES,
+            client,
+            dns_cache: Arc::new(RwLock::new(HashMap::new())),
+            host_semaphores: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Perform a bounded, host-allowlisted HTTP GET and return raw response bytes/text.
+    /// Safe to invoke synchronously from Nushell commands on Rayon worker threads or
+    /// even from inside another Tokio runtime.
+    pub fn get_raw(&self, url_str: &str) -> Result<OpenApiResponse, String> {
+        let parsed = Url::parse(url_str.trim())
+            .map_err(|e| format!("sandbox: invalid http get URL `{url_str}`: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "sandbox: unsupported URL scheme `{}` (http get only allows http:// and https://)",
+                parsed.scheme()
+            ));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err("sandbox: http get URL has no host".to_string());
+        };
+        if !host_is_allowed(&self.allowed_hosts, &parsed) {
+            return Err(format!(
+                "sandbox: host `{host}` is not in --allow-host allowlist"
+            ));
+        }
+
+        let runtime = shared_http_runtime()?;
+        let allowed_hosts = Arc::clone(&self.allowed_hosts);
+        let allow_private = effective_allow_private_net(self.allow_private_net);
+        let timeout = self.timeout;
+        let max_bytes = self.max_bytes;
+        let max_concurrency = self.max_concurrency;
+        let max_retries = self.max_retries;
+        let client = self.client.clone();
+        let dns_cache = Arc::clone(&self.dns_cache);
+        let host_semaphores = Arc::clone(&self.host_semaphores);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = runtime.spawn(async move {
+            let deadline = Instant::now() + timeout;
+            let fut = execute_host_http_get(
+                client,
+                parsed,
+                allowed_hosts,
+                allow_private,
+                max_bytes,
+                max_concurrency,
+                max_retries,
+                dns_cache,
+                host_semaphores,
+                deadline,
+            );
+            let outcome = match tokio::time::timeout(timeout, fut).await {
+                Ok(res) => res,
+                Err(_) => (
+                    Err(format!(
+                        "http get timed out after {}",
+                        format_duration(timeout)
+                    )),
+                    None,
+                ),
+            };
+            let _ = tx.send(outcome);
+        });
+
+        let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
+        let (result, audit) = match rx.recv_timeout(outer_timeout) {
+            Ok(pair) => pair,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                handle.abort();
+                return Err(format!(
+                    "http get timed out after {}",
+                    format_duration(timeout)
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("http get task terminated unexpectedly".to_string());
+            }
+        };
+
+        if let Some(meta) = audit {
+            crate::sandbox::record_upstream_audit(meta.host.as_deref(), meta.response_bytes);
+        }
+        result
+    }
+}
+
+fn host_is_allowed(rules: &[AllowedHostRule], url: &Url) -> bool {
+    rules.iter().any(|r| r.matches(url))
+}
+
+fn semaphore_for_host(
+    map: &Mutex<HashMap<String, Arc<Semaphore>>>,
+    host: &str,
+    max_concurrency: usize,
+) -> Arc<Semaphore> {
+    let key = host.to_ascii_lowercase();
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Semaphore::new(max_concurrency.max(1))))
+        .clone()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_host_http_get(
+    client: reqwest::Client,
+    orig_url: Url,
+    allowed_hosts: Arc<Vec<AllowedHostRule>>,
+    allow_private: bool,
+    max_bytes: usize,
+    max_concurrency: usize,
+    max_retries: usize,
+    dns_cache: Arc<DnsCache>,
+    host_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    deadline: Instant,
+) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
+    let mut retries_used = 0usize;
+
+    'retry: loop {
+        let mut url = orig_url.clone();
         let mut hops = 0usize;
 
         loop {
-            validate_url_ssrf_cached(&url, allow_private, hops > 0, Some(&self.dns_cache)).await?;
+            if !host_is_allowed(&allowed_hosts, &url) {
+                let h = url.host_str().unwrap_or("");
+                return (
+                    Err(format!(
+                        "sandbox: host `{h}` is not in --allow-host allowlist"
+                    )),
+                    None,
+                );
+            }
+            if let Err(e) =
+                validate_url_ssrf_cached(&url, allow_private, hops > 0, Some(&dns_cache)).await
+            {
+                return (Err(format!("sandbox: {e}")), None);
+            }
 
-            let same_origin = url_origin_key(&url) == initial_origin;
-            let mut headers = if same_origin {
-                self.same_origin_headers.clone()
-            } else {
-                self.cross_origin_headers.clone()
+            let req_host = url
+                .host_str()
+                .map(|h| unbracket_host(h).to_ascii_lowercase())
+                .unwrap_or_default();
+            let sem = semaphore_for_host(&host_semaphores, &req_host, max_concurrency);
+            let permit = match sem.acquire().await {
+                Ok(p) => p,
+                Err(_) => return (Err("HTTP concurrency semaphore closed".to_string()), None),
             };
-            if same_origin && !extra_headers.is_empty() {
-                for (name, val) in &extra_headers {
-                    headers.insert(name.clone(), val.clone());
-                }
-            }
-            if body.is_some() && !headers.contains_key(CONTENT_TYPE) {
-                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            }
 
-            let mut req = client.request(method.clone(), url.clone()).headers(headers);
-            if let Some(ref payload) = body {
-                req = req.body(payload.clone());
-            }
-
-            let mut resp = req
+            let mut resp = match client
+                .get(url.clone())
+                .header(
+                    ACCEPT,
+                    HeaderValue::from_static("application/json, text/plain;q=0.8, */*;q=0.5"),
+                )
+                .header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"))
                 .send()
                 .await
-                .map_err(|e| format!("HTTP {} {} failed: {e}", method, strip_url_query(&url)))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return (
+                        Err(format!("HTTP GET {} failed: {e}", strip_url_query(&url))),
+                        None,
+                    );
+                }
+            };
 
             let status = resp.status();
+            let audit_host = if req_host.is_empty() {
+                None
+            } else {
+                Some(req_host.clone())
+            };
 
             if status.is_redirection() {
                 let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
-                    return Err(format!(
-                        "HTTP {}: redirect without Location header",
-                        status.as_u16()
-                    ));
+                    return (
+                        Err(format!(
+                            "HTTP {}: redirect without Location header",
+                            status.as_u16()
+                        )),
+                        Some(UpstreamAuditMeta {
+                            host: audit_host,
+                            response_bytes: 0,
+                        }),
+                    );
                 };
                 if hops >= MAX_REDIRECTS {
-                    return Err(format!(
-                        "HTTP {}: exceeded max redirects ({MAX_REDIRECTS})",
-                        status.as_u16()
-                    ));
+                    return (
+                        Err(format!(
+                            "HTTP {}: exceeded max redirects ({MAX_REDIRECTS})",
+                            status.as_u16()
+                        )),
+                        Some(UpstreamAuditMeta {
+                            host: audit_host,
+                            response_bytes: 0,
+                        }),
+                    );
                 }
-                let next_url = url
-                    .join(loc)
-                    .map_err(|e| format!("invalid redirect Location `{loc}`: {e}"))?;
-                // Validate redirect target immediately (always bypasses DNS cache; blocks SSRF 302 -> private/metadata IP).
-                validate_url_ssrf_cached(&next_url, allow_private, true, None).await?;
-
-                if status == StatusCode::SEE_OTHER
-                    || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
-                        && method == Method::POST)
+                let next_url = match url.join(loc) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return (
+                            Err(format!("invalid redirect Location `{loc}`: {e}")),
+                            Some(UpstreamAuditMeta {
+                                host: audit_host,
+                                response_bytes: 0,
+                            }),
+                        );
+                    }
+                };
+                if !host_is_allowed(&allowed_hosts, &next_url) {
+                    let next_host = next_url.host_str().unwrap_or("");
+                    return (
+                        Err(format!(
+                            "sandbox: redirect to host `{next_host}` is not in --allow-host allowlist"
+                        )),
+                        None,
+                    );
+                }
+                if let Err(e) = validate_url_ssrf_cached(&next_url, allow_private, true, None).await
                 {
-                    method = Method::GET;
-                    body = None;
+                    return (Err(format!("sandbox: {e}")), None);
                 }
+                drop(permit);
                 url = next_url;
                 hops += 1;
                 continue;
             }
 
             if !status.is_success() {
+                let rl_headers = parse_rate_limit_headers(resp.headers());
                 let snippet = read_error_snippet(&mut resp, MAX_ERROR_BODY_BYTES).await;
-                let clean = redact_secrets(&snippet, &self.secrets);
-                return Err(if clean.is_empty() {
-                    format!("HTTP {}", status.as_u16())
-                } else {
-                    format!("HTTP {}: {}", status.as_u16(), clean)
-                });
+                let resp_bytes = snippet.len();
+
+                if is_rate_limited_response(status, &rl_headers, &snippet) {
+                    let wait_secs = rl_headers.reset_in_secs.unwrap_or(1);
+                    let wait_dur = retry_sleep_duration(wait_secs);
+                    if retries_used < max_retries
+                        && wait_secs <= MAX_AUTO_RETRY_WAIT_SECS
+                        && Instant::now() + wait_dur + Duration::from_millis(100) < deadline
+                    {
+                        drop(permit);
+                        tokio::time::sleep(wait_dur).await;
+                        retries_used += 1;
+                        continue 'retry;
+                    }
+                    return (
+                        Err(format_rate_limited_error(
+                            if req_host.is_empty() { "http" } else { &req_host },
+                            status.as_u16(),
+                            rl_headers.reset_in_secs,
+                            rl_headers.remaining,
+                        )),
+                        Some(UpstreamAuditMeta {
+                            host: audit_host,
+                            response_bytes: resp_bytes,
+                        }),
+                    );
+                }
+
+                return (
+                    Err(if snippet.is_empty() {
+                        format!("HTTP {}", status.as_u16())
+                    } else {
+                        format!("HTTP {}: {}", status.as_u16(), snippet)
+                    }),
+                    Some(UpstreamAuditMeta {
+                        host: audit_host,
+                        response_bytes: resp_bytes,
+                    }),
+                );
             }
 
-            if status == StatusCode::NO_CONTENT || method == Method::HEAD {
-                return Ok(OpenApiResponse::Empty);
+            if status == StatusCode::NO_CONTENT {
+                return (
+                    Ok(OpenApiResponse::Empty),
+                    Some(UpstreamAuditMeta {
+                        host: audit_host,
+                        response_bytes: 0,
+                    }),
+                );
             }
 
-            let raw = read_response_bounded(&mut resp, self.max_bytes).await?;
-            let first_non_ws = raw.iter().position(|b| !b.is_ascii_whitespace());
-            let Some(first_idx) = first_non_ws else {
-                return Ok(OpenApiResponse::Empty);
+            let raw = match read_response_bounded(&mut resp, max_bytes).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return (
+                        Err(e),
+                        Some(UpstreamAuditMeta {
+                            host: audit_host,
+                            response_bytes: 0,
+                        }),
+                    );
+                }
             };
-            let first_byte = raw[first_idx];
-            if matches!(
-                first_byte,
-                b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
-            ) {
-                return Ok(OpenApiResponse::JsonBytes(raw));
-            }
-            let text = match String::from_utf8(raw) {
-                Ok(s) => s,
-                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-            };
-            return Ok(OpenApiResponse::Text(text));
+            let resp_bytes = raw.len();
+            return (
+                Ok(classify_raw_response(raw)),
+                Some(UpstreamAuditMeta {
+                    host: audit_host,
+                    response_bytes: resp_bytes,
+                }),
+            );
         }
     }
 }
@@ -910,10 +1798,13 @@ fn build_static_header_maps(
     static_headers: &[(HeaderName, HeaderValue, bool)],
 ) -> (HeaderMap, HeaderMap) {
     let accept_val = HeaderValue::from_static("application/json, text/plain;q=0.8, */*;q=0.5");
-    let mut same_origin = HeaderMap::with_capacity(static_headers.len() + 2);
-    let mut cross_origin = HeaderMap::with_capacity(static_headers.len() + 2);
+    let gzip_val = HeaderValue::from_static("gzip");
+    let mut same_origin = HeaderMap::with_capacity(static_headers.len() + 3);
+    let mut cross_origin = HeaderMap::with_capacity(static_headers.len() + 3);
     same_origin.insert(ACCEPT, accept_val.clone());
     cross_origin.insert(ACCEPT, accept_val);
+    same_origin.insert(ACCEPT_ENCODING, gzip_val.clone());
+    cross_origin.insert(ACCEPT_ENCODING, gzip_val);
     for (name, val, sensitive) in static_headers {
         same_origin.insert(name.clone(), val.clone());
         if !*sensitive {
@@ -1481,6 +2372,7 @@ fn build_http_client(call_timeout: Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
+        .http2_adaptive_window(true)
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("nucage/0.1")
@@ -1601,6 +2493,9 @@ async fn fetch_remote_spec(
 
         let same_origin = url_origin_key(&url) == initial_origin;
         let mut req = client.get(url.clone());
+        if !static_headers.iter().any(|(n, _, _)| *n == ACCEPT_ENCODING) {
+            req = req.header(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        }
         for (name, val, sensitive) in static_headers {
             if same_origin || !*sensitive {
                 req = req.header(name.clone(), val.clone());
@@ -2007,10 +2902,49 @@ fn encode_path_segment(value: &str) -> String {
     out
 }
 
+fn is_gzip_encoded(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .map(|s| {
+                s.split(',').any(|part| {
+                    let p = part.trim();
+                    p.eq_ignore_ascii_case("gzip") || p.eq_ignore_ascii_case("x-gzip")
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn decompress_gzip_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    if compressed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let decoder = GzDecoder::new(compressed);
+    let cap = compressed
+        .len()
+        .saturating_mul(2)
+        .min(max_bytes)
+        .min(8 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("decompressing gzip HTTP response body: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "HTTP response exceeded max size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
+}
+
 async fn read_response_bounded(
     resp: &mut reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    let gzip = is_gzip_encoded(resp.headers());
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(format!(
@@ -2035,10 +2969,14 @@ async fn read_response_bounded(
         }
         buf.extend_from_slice(&chunk);
     }
+    if gzip {
+        return decompress_gzip_bounded(&buf, max_bytes);
+    }
     Ok(buf)
 }
 
 async fn read_error_snippet(resp: &mut reqwest::Response, limit: usize) -> String {
+    let gzip = is_gzip_encoded(resp.headers());
     let mut buf = Vec::new();
     while buf.len() < limit {
         match resp.chunk().await {
@@ -2050,7 +2988,21 @@ async fn read_error_snippet(resp: &mut reqwest::Response, limit: usize) -> Strin
             _ => break,
         }
     }
-    String::from_utf8_lossy(&buf)
+    let text_bytes = if gzip && !buf.is_empty() {
+        let mut decoded = Vec::new();
+        if GzDecoder::new(buf.as_slice())
+            .take(limit as u64)
+            .read_to_end(&mut decoded)
+            .is_ok()
+        {
+            decoded
+        } else {
+            buf
+        }
+    } else {
+        buf
+    };
+    String::from_utf8_lossy(&text_bytes)
         .trim()
         .chars()
         .take(512)
@@ -2658,15 +3610,18 @@ fn compile_operations(
 }
 
 fn build_allowed_methods(config: &OpenApiConfig) -> HashSet<String> {
-    if !config.allow_methods.is_empty() {
-        return config
-            .allow_methods
+    build_allowed_methods_from(config.read_only, &config.allow_methods)
+}
+
+fn build_allowed_methods_from(read_only: bool, allow_methods: &[String]) -> HashSet<String> {
+    if !allow_methods.is_empty() {
+        return allow_methods
             .iter()
             .map(|m| m.trim().to_ascii_uppercase())
             .filter(|m| !m.is_empty())
             .collect();
     }
-    if config.read_only {
+    if read_only {
         ["GET", "HEAD"].into_iter().map(str::to_string).collect()
     } else {
         HTTP_METHODS
@@ -2674,6 +3629,866 @@ fn build_allowed_methods(config: &OpenApiConfig) -> HashSet<String> {
             .map(|m| m.to_ascii_uppercase())
             .collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight `"type": "rest"` endpoint shorthand compilation
+// ---------------------------------------------------------------------------
+
+struct ParsedRestPathParam {
+    raw_name: String,
+    kind: String,
+}
+
+struct ParsedRestQueryParam {
+    raw_name: String,
+    kind: String,
+    required: bool,
+}
+
+struct ParsedRestEndpoint {
+    method: String,
+    path_template: String,
+    path_params: Vec<ParsedRestPathParam>,
+    query_params: Vec<ParsedRestQueryParam>,
+}
+
+fn parse_rest_param_type(raw_type: &str) -> Result<String> {
+    match raw_type.trim().to_ascii_lowercase().as_str() {
+        "" | "string" | "str" => Ok("string".to_string()),
+        "int" | "integer" => Ok("int".to_string()),
+        "float" | "number" => Ok("float".to_string()),
+        "bool" | "boolean" => Ok("bool".to_string()),
+        "any" | "json" | "array" | "object" => Ok("any".to_string()),
+        other => bail!("unsupported REST parameter type `{other}` (expected string, int, float, bool, or any)"),
+    }
+}
+
+fn parse_rest_endpoint_spec(raw: &str) -> Result<ParsedRestEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("REST endpoint spec is empty");
+    }
+
+    let (method_upper, target) = match trimmed.split_once(char::is_whitespace) {
+        Some((m, rest)) => (m.trim().to_ascii_uppercase(), rest.trim()),
+        None if trimmed.starts_with('/') => ("GET".to_string(), trimmed),
+        None => bail!("invalid REST endpoint spec `{raw}` (expected `<METHOD> /path[?query]`)"),
+    };
+
+    if !HTTP_METHODS
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&method_upper))
+    {
+        bail!("unsupported HTTP method `{method_upper}` in REST endpoint spec `{raw}`");
+    }
+    let _ = Method::from_bytes(method_upper.as_bytes())
+        .with_context(|| format!("invalid HTTP method `{method_upper}`"))?;
+
+    if target.is_empty() {
+        bail!("missing path in REST endpoint spec `{raw}`");
+    }
+
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p.trim(), Some(q.trim())),
+        None => (target, None),
+    };
+    if raw_path.is_empty() || !raw_path.starts_with('/') {
+        bail!("REST endpoint path `{raw_path}` must start with `/`");
+    }
+
+    // Parse `{param}` or `{param:type}` placeholders and normalize to `{param}` in `path_template`.
+    let mut normalized_path = String::with_capacity(raw_path.len());
+    let mut path_params: Vec<ParsedRestPathParam> = Vec::new();
+    let mut rest = raw_path;
+    while let Some(open) = rest.find('{') {
+        normalized_path.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            bail!("unclosed `{{` in REST endpoint path `{raw_path}`");
+        };
+        let inner = after_open[..close].trim();
+        if inner.is_empty() {
+            bail!("empty path parameter `{{}}` in REST endpoint path `{raw_path}`");
+        }
+        let (name_part, type_part) = match inner.split_once(':') {
+            Some((n, t)) => (n.trim().trim_end_matches('!'), t.trim().trim_end_matches('!')),
+            None => (inner.trim_end_matches('!'), ""),
+        };
+        if name_part.is_empty() || name_part.chars().any(char::is_whitespace) {
+            bail!("invalid path parameter `{inner}` in REST endpoint path `{raw_path}`");
+        }
+        let kind = parse_rest_param_type(type_part)?;
+        normalized_path.push('{');
+        normalized_path.push_str(name_part);
+        normalized_path.push('}');
+        if !path_params.iter().any(|p| p.raw_name == name_part) {
+            path_params.push(ParsedRestPathParam {
+                raw_name: name_part.to_string(),
+                kind,
+            });
+        }
+        rest = &after_open[close + 1..];
+    }
+    normalized_path.push_str(rest);
+
+    let mut query_params: Vec<ParsedRestQueryParam> = Vec::new();
+    if let Some(qs) = raw_query {
+        if !qs.is_empty() {
+            for seg in qs.split('&') {
+                let token = seg.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                let mut required = false;
+                let (name_raw, type_raw) = match token.split_once(':') {
+                    Some((lhs, rhs)) => {
+                        let lhs_t = lhs.trim();
+                        let rhs_t = rhs.trim();
+                        let lhs_clean = if let Some(s) = lhs_t.strip_suffix('!') {
+                            required = true;
+                            s.trim()
+                        } else {
+                            lhs_t
+                        };
+                        let rhs_clean = if let Some(s) = rhs_t.strip_suffix('!') {
+                            required = true;
+                            s.trim()
+                        } else {
+                            rhs_t
+                        };
+                        (lhs_clean, rhs_clean)
+                    }
+                    None => {
+                        if let Some(s) = token.strip_suffix('!') {
+                            required = true;
+                            (s.trim(), "")
+                        } else {
+                            (token, "")
+                        }
+                    }
+                };
+                if name_raw.is_empty() || name_raw.chars().any(char::is_whitespace) {
+                    bail!("invalid query parameter `{token}` in REST endpoint spec `{raw}`");
+                }
+                let kind = parse_rest_param_type(type_raw)?;
+                if !query_params.iter().any(|q| q.raw_name == name_raw) {
+                    query_params.push(ParsedRestQueryParam {
+                        raw_name: name_raw.to_string(),
+                        kind,
+                        required,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(ParsedRestEndpoint {
+        method: method_upper,
+        path_template: normalized_path,
+        path_params,
+        query_params,
+    })
+}
+
+fn compile_rest_endpoints(
+    server_cmd: &str,
+    config: &RestConfig,
+) -> Result<(Vec<ToolDef>, Vec<CompiledRoute>)> {
+    let allowed_methods = build_allowed_methods_from(config.read_only, &config.allow_methods);
+    let server_ident = sanitize_ident(server_cmd);
+
+    let mut tools = Vec::with_capacity(config.endpoints.len());
+    let mut routes = Vec::with_capacity(config.endpoints.len());
+    let mut used_kebab: HashSet<String> = HashSet::with_capacity(config.endpoints.len());
+    let mut used_ops: HashSet<String> = HashSet::with_capacity(config.endpoints.len());
+
+    for (ep_name, raw_spec) in &config.endpoints {
+        let parsed = parse_rest_endpoint_spec(raw_spec)
+            .with_context(|| format!("parsing REST endpoint `{ep_name}`"))?;
+        if !allowed_methods.contains(parsed.method.as_str()) {
+            continue;
+        }
+
+        let base_kebab = {
+            let k = to_kebab_case(ep_name);
+            if k.is_empty() {
+                parsed.method.to_ascii_lowercase()
+            } else {
+                k
+            }
+        };
+        let unique_kebab = deduplicate_name(&base_kebab, &mut used_kebab);
+        let base_op = format!("{}_{}", server_ident, unique_kebab.replace('-', "_"));
+        let op_key = deduplicate_name(&base_op, &mut used_ops);
+        let command = format!("{server_cmd} {unique_kebab}");
+        let mutating = !matches!(parsed.method.as_str(), "GET" | "HEAD");
+
+        let mut tool_params =
+            Vec::with_capacity(parsed.path_params.len() + parsed.query_params.len() + 1);
+        let mut used_flags: HashSet<String> =
+            HashSet::with_capacity(parsed.path_params.len() + parsed.query_params.len() + 2);
+        used_flags.insert("help".to_string());
+
+        let mut bound_path = Vec::with_capacity(parsed.path_params.len());
+        for pp in &parsed.path_params {
+            let flag_base = to_kebab_case(&pp.raw_name);
+            let flag_name = allocate_flag_name(&flag_base, "path", &mut used_flags);
+            let arg_name = flag_name.clone();
+            tool_params.push(ToolParam {
+                name: flag_name,
+                kind: pp.kind.clone(),
+                required: true,
+                desc: format!("Path parameter `{}`.", pp.raw_name),
+                arg_name: arg_name.clone(),
+                raw_schema: None,
+            });
+            bound_path.push(BoundParam {
+                raw_name: pp.raw_name.clone(),
+                arg_name,
+                required: true,
+                explode: true,
+            });
+        }
+
+        let mut bound_query = Vec::with_capacity(parsed.query_params.len());
+        for qp in &parsed.query_params {
+            let flag_base = to_kebab_case(&qp.raw_name);
+            let flag_name = allocate_flag_name(&flag_base, "query", &mut used_flags);
+            let arg_name = flag_name.clone();
+            tool_params.push(ToolParam {
+                name: flag_name,
+                kind: qp.kind.clone(),
+                required: qp.required,
+                desc: format!("Query parameter `{}`.", qp.raw_name),
+                arg_name: arg_name.clone(),
+                raw_schema: None,
+            });
+            bound_query.push(BoundParam {
+                raw_name: qp.raw_name.clone(),
+                arg_name,
+                required: qp.required,
+                explode: true,
+            });
+        }
+
+        let compiled_body = if matches!(parsed.method.as_str(), "POST" | "PUT" | "PATCH") {
+            let body_flag = allocate_flag_name("body", "body", &mut used_flags);
+            tool_params.push(ToolParam {
+                name: body_flag.clone(),
+                kind: "any".to_string(),
+                required: false,
+                desc: "JSON request body.".to_string(),
+                arg_name: body_flag.clone(),
+                raw_schema: None,
+            });
+            Some(CompiledBody {
+                required: false,
+                body_arg_name: body_flag,
+                flat_fields: Vec::new(),
+            })
+        } else {
+            None
+        };
+
+        let path_parts = compile_path_parts(&parsed.path_template, &bound_path);
+        let description = format!("{} {}", parsed.method, parsed.path_template);
+        let example = build_example(&command, &tool_params);
+        let aliases = build_aliases(
+            server_cmd,
+            &unique_kebab,
+            Some(ep_name),
+            &parsed.method.to_ascii_lowercase(),
+            &[],
+            &parsed.path_template,
+        );
+
+        tools.push(ToolDef {
+            op: op_key.clone(),
+            command,
+            description,
+            params: tool_params,
+            example,
+            aliases,
+            mutating,
+        });
+
+        routes.push(CompiledRoute {
+            op: op_key,
+            method: parsed.method,
+            path_parts,
+            path_template_len: parsed.path_template.len() + 1,
+            query_params: bound_query,
+            header_params: Vec::new(),
+            body: compiled_body,
+        });
+    }
+
+    Ok((tools, routes))
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI & REST spec validation (`nucage tools --validate`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidationIssue {
+    pub severity: String,
+    pub server: String,
+    pub location: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FlagMapping {
+    pub server: String,
+    pub command: String,
+    pub param: String,
+    pub flag: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpecValidationReport {
+    pub valid: bool,
+    pub servers_checked: usize,
+    pub total_tools: usize,
+    pub filtered_write_ops: usize,
+    pub camel_case_flags: Vec<FlagMapping>,
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl SpecValidationReport {
+    pub fn empty() -> Self {
+        Self {
+            valid: true,
+            servers_checked: 0,
+            total_tools: 0,
+            filtered_write_ops: 0,
+            camel_case_flags: Vec::new(),
+            issues: Vec::new(),
+        }
+    }
+
+    pub fn merge(&mut self, other: SpecValidationReport) {
+        self.valid = self.valid && other.valid;
+        self.servers_checked += other.servers_checked;
+        self.total_tools += other.total_tools;
+        self.filtered_write_ops += other.filtered_write_ops;
+        self.camel_case_flags.extend(other.camel_case_flags);
+        self.issues.extend(other.issues);
+    }
+
+    pub(crate) fn push_issue(
+        &mut self,
+        severity: &str,
+        server: &str,
+        location: impl Into<String>,
+        message: impl Into<String>,
+        suggestion: Option<String>,
+    ) {
+        if severity == "error" {
+            self.valid = false;
+        }
+        self.issues.push(ValidationIssue {
+            severity: severity.to_string(),
+            server: server.to_string(),
+            location: location.into(),
+            message: message.into(),
+            suggestion,
+        });
+    }
+}
+
+/// Inspect an OpenAPI 3.0/3.1 configuration and spec document, returning structured
+/// issues, filtered write-op counts, and camelCase -> `--kebab-case` flag mappings.
+pub fn validate_openapi_spec(
+    server_name: &str,
+    config: &OpenApiConfig,
+    max_bytes: usize,
+) -> SpecValidationReport {
+    let mut report = SpecValidationReport::empty();
+    report.servers_checked = 1;
+
+    let server_cmd = sanitize_server_name(server_name);
+    let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
+    let static_headers = match compile_static_headers(&resolved_headers) {
+        Ok(h) => h,
+        Err(e) => {
+            report.push_issue(
+                "error",
+                server_name,
+                "headers",
+                redact_secrets(&format!("{e:#}"), &secrets),
+                Some("Check static header names and values in your upstream config.".to_string()),
+            );
+            Vec::new()
+        }
+    };
+
+    let trimmed_spec = config.spec.trim();
+    if trimmed_spec.is_empty() {
+        report.push_issue(
+            "error",
+            server_name,
+            "spec",
+            "OpenAPI spec path or URL is empty",
+            Some("Provide a local OpenAPI file path or http(s):// URL.".to_string()),
+        );
+        return report;
+    }
+
+    let (raw_bytes, spec_url) = if is_remote_spec(trimmed_spec) {
+        let allow_private = effective_allow_private_net(config.allow_private_net);
+        let timeout = effective_timeout(Duration::from_secs(15), config.timeout_ms);
+        let fetch_res = (|| -> Result<(Vec<u8>, Option<Url>)> {
+            let client = build_http_client(timeout)?;
+            let runtime = shared_http_runtime().map_err(|e| anyhow!("{e}"))?;
+            let spec_owned = trimmed_spec.to_string();
+            let headers_owned = static_headers.clone();
+            let secrets_owned = secrets.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let handle = runtime.spawn(async move {
+                let res = load_spec_bytes(
+                    Some(&client),
+                    &spec_owned,
+                    &headers_owned,
+                    &secrets_owned,
+                    allow_private,
+                    timeout,
+                    max_bytes,
+                )
+                .await;
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(timeout.saturating_add(Duration::from_millis(500))) {
+                Ok(res) => res,
+                Err(_) => {
+                    handle.abort();
+                    bail!(
+                        "fetching OpenAPI spec `{trimmed_spec}` timed out after {}",
+                        format_duration(timeout)
+                    )
+                }
+            }
+        })();
+        match fetch_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                report.push_issue(
+                    "error",
+                    server_name,
+                    "spec",
+                    redact_secrets(&format!("{e:#}"), &secrets),
+                    None,
+                );
+                return report;
+            }
+        }
+    } else {
+        match read_local_spec_bytes(Path::new(trimmed_spec), None, max_bytes) {
+            Ok(bytes) => (bytes, None),
+            Err(e) => {
+                report.push_issue(
+                    "error",
+                    server_name,
+                    "spec",
+                    format!("{e:#}"),
+                    Some("Verify the OpenAPI file path exists and is readable.".to_string()),
+                );
+                return report;
+            }
+        }
+    };
+
+    let root = match parse_spec_document(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            report.push_issue(
+                "error",
+                server_name,
+                "spec",
+                format!("Failed to parse OpenAPI JSON/YAML: {e:#}"),
+                None,
+            );
+            return report;
+        }
+    };
+
+    if let Err(e) = validate_openapi_root(&root) {
+        report.push_issue("error", server_name, "root", format!("{e:#}"), None);
+        return report;
+    }
+
+    match resolve_base_url(&root, config.base_url.as_deref(), spec_url.as_ref()) {
+        Ok(base) => {
+            if let Err(e) = validate_base_url_scheme(&base) {
+                report.push_issue(
+                    "error",
+                    server_name,
+                    "servers",
+                    format!("{e:#}"),
+                    Some("Use an http:// or https:// base URL.".to_string()),
+                );
+            }
+        }
+        Err(e) => {
+            report.push_issue(
+                "error",
+                server_name,
+                "servers",
+                format!("{e:#}"),
+                Some(
+                    "Add a valid http(s):// entry to `servers[0].url` or set `base_url` in config."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    let Some(paths) = root.get("paths").and_then(Value::as_object) else {
+        report.push_issue(
+            "error",
+            server_name,
+            "paths",
+            "OpenAPI spec `paths` must be an object",
+            None,
+        );
+        return report;
+    };
+
+    let allowed_methods = build_allowed_methods(config);
+    let include_tags: Vec<String> = config
+        .include_tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let include_paths: Vec<&str> = config
+        .include_paths
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut used_kebab: HashSet<String> = HashSet::with_capacity(paths.len() * 2);
+    let mut visited: Vec<String> = Vec::with_capacity(MAX_REF_DEPTH);
+    let mut cache = CompileCache::default();
+
+    for (path_template, raw_path_item) in paths {
+        if !include_paths.is_empty() && !matches_any_path(path_template, &include_paths) {
+            continue;
+        }
+        let Some(path_item) = resolve_ref(&root, raw_path_item, 0, &mut visited, &mut cache) else {
+            continue;
+        };
+        let Some(path_obj) = path_item.as_object() else {
+            continue;
+        };
+        let path_level_params =
+            collect_parameters(&root, path_obj.get("parameters"), &mut visited, &mut cache);
+
+        for method_str in HTTP_METHODS {
+            let Some(op_obj) = path_obj.get(method_str).and_then(Value::as_object) else {
+                continue;
+            };
+            let method_upper = method_str.to_ascii_uppercase();
+
+            let op_tags: Vec<String> = op_obj
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !include_tags.is_empty()
+                && !op_tags
+                    .iter()
+                    .any(|t| include_tags.contains(&t.to_ascii_lowercase()))
+            {
+                continue;
+            }
+
+            if !allowed_methods.contains(method_upper.as_str()) {
+                if !matches!(method_upper.as_str(), "GET" | "HEAD") {
+                    report.filtered_write_ops += 1;
+                }
+                continue;
+            }
+
+            report.total_tools += 1;
+            let op_loc = format!("{method_upper} {path_template}");
+            let op_id = op_obj
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let base_kebab = derive_kebab_op(&server_cmd, method_str, path_template, op_id);
+            let is_duplicate = used_kebab.contains(&base_kebab);
+            let unique_kebab = deduplicate_name(&base_kebab, &mut used_kebab);
+            let command = format!("{server_cmd} {unique_kebab}");
+
+            if op_id.is_none() {
+                report.push_issue(
+                    "warning",
+                    server_name,
+                    op_loc.clone(),
+                    format!("Operation is missing `operationId`; derived `{command}` from path"),
+                    Some("Add a concise `operationId` for cleaner Nushell command names.".to_string()),
+                );
+            }
+            if is_duplicate {
+                report.push_issue(
+                    "warning",
+                    server_name,
+                    op_loc.clone(),
+                    format!(
+                        "Duplicate command `{server_cmd} {base_kebab}` auto-deduplicated to `{command}`"
+                    ),
+                    Some("Give each operation a unique `operationId`.".to_string()),
+                );
+            }
+
+            let op_level_params =
+                collect_parameters(&root, op_obj.get("parameters"), &mut visited, &mut cache);
+            let merged_params = merge_parameters(&path_level_params, &op_level_params);
+
+            let mut used_flags: HashSet<String> = HashSet::with_capacity(merged_params.len() + 2);
+            used_flags.insert("help".to_string());
+            let mut declared_path_params: HashSet<String> = HashSet::new();
+
+            for param_val in merged_params {
+                let Some(pobj) = param_val.as_object() else {
+                    continue;
+                };
+                let Some(raw_name) = pobj.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(location) = pobj.get("in").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !matches!(location, "path" | "query" | "header") {
+                    continue;
+                }
+                if location == "header" && is_sensitive_header_name(raw_name) {
+                    continue;
+                }
+                if location == "path" {
+                    declared_path_params.insert(raw_name.to_string());
+                }
+                let flag_base = to_kebab_case(raw_name);
+                let flag_name = allocate_flag_name(&flag_base, location, &mut used_flags);
+                if raw_name != flag_name {
+                    report.camel_case_flags.push(FlagMapping {
+                        server: server_name.to_string(),
+                        command: command.clone(),
+                        param: raw_name.to_string(),
+                        flag: format!("--{flag_name}"),
+                    });
+                }
+            }
+
+            for placeholder in extract_path_placeholders(path_template) {
+                if !declared_path_params.contains(&placeholder) {
+                    let flag_base = to_kebab_case(&placeholder);
+                    let flag_name = allocate_flag_name(&flag_base, "path", &mut used_flags);
+                    report.push_issue(
+                        "warning",
+                        server_name,
+                        op_loc.clone(),
+                        format!(
+                            "Undeclared path parameter `{{{placeholder}}}` in `{path_template}` (auto-synthesized as required --{flag_name})"
+                        ),
+                        Some(format!(
+                            "Declare `name: \"{placeholder}\", in: \"path\", required: true` in parameters."
+                        )),
+                    );
+                    if placeholder != flag_name {
+                        report.camel_case_flags.push(FlagMapping {
+                            server: server_name.to_string(),
+                            command: command.clone(),
+                            param: placeholder,
+                            flag: format!("--{flag_name}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if report.filtered_write_ops > 0 {
+        report.push_issue(
+            "info",
+            server_name,
+            "config",
+            format!(
+                "{} mutating operation(s) filtered out by read-only mode",
+                report.filtered_write_ops
+            ),
+            Some(
+                "Pass --allow-writes or set `read_only: false` / `allow_methods` to expose write operations."
+                    .to_string(),
+            ),
+        );
+    }
+
+    report
+}
+
+/// Inspect a lightweight `"type": "rest"` configuration, returning structured issues,
+/// filtered write-op counts, and camelCase -> `--kebab-case` flag mappings.
+pub fn validate_rest_config(server_name: &str, config: &RestConfig) -> SpecValidationReport {
+    let mut report = SpecValidationReport::empty();
+    report.servers_checked = 1;
+
+    let server_cmd = sanitize_server_name(server_name);
+    let base_url = config.base_url.trim().trim_end_matches('/');
+    if base_url.is_empty() {
+        report.push_issue(
+            "error",
+            server_name,
+            "base_url",
+            "REST upstream `base_url` is empty",
+            Some("Set `base_url` to an http:// or https:// API root.".to_string()),
+        );
+    } else if let Err(e) = validate_base_url_scheme(base_url) {
+        report.push_issue(
+            "error",
+            server_name,
+            "base_url",
+            format!("{e:#}"),
+            Some("Use an http:// or https:// URL for `base_url`.".to_string()),
+        );
+    }
+
+    let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
+    if let Err(e) = compile_static_headers(&resolved_headers) {
+        report.push_issue(
+            "error",
+            server_name,
+            "headers",
+            redact_secrets(&format!("{e:#}"), &secrets),
+            Some("Check static header names and values.".to_string()),
+        );
+    }
+
+    if config.endpoints.is_empty() {
+        report.push_issue(
+            "warning",
+            server_name,
+            "endpoints",
+            "REST upstream has no endpoints configured",
+            Some(
+                "Add entries like `\"search\": \"GET /search?query&hitsPerPage:int\"`.".to_string(),
+            ),
+        );
+        return report;
+    }
+
+    let allowed_methods = build_allowed_methods_from(config.read_only, &config.allow_methods);
+    let mut used_kebab: HashSet<String> = HashSet::with_capacity(config.endpoints.len());
+
+    for (ep_name, raw_spec) in &config.endpoints {
+        let parsed = match parse_rest_endpoint_spec(raw_spec) {
+            Ok(p) => p,
+            Err(e) => {
+                report.push_issue(
+                    "error",
+                    server_name,
+                    format!("endpoints.{ep_name}"),
+                    format!("{e:#}"),
+                    Some(
+                        "Use format `<METHOD> /path/{param}?query&limit:int` (add `!` for required query params)."
+                            .to_string(),
+                    ),
+                );
+                continue;
+            }
+        };
+
+        if !allowed_methods.contains(parsed.method.as_str()) {
+            if !matches!(parsed.method.as_str(), "GET" | "HEAD") {
+                report.filtered_write_ops += 1;
+            }
+            continue;
+        }
+
+        report.total_tools += 1;
+        let base_kebab = {
+            let k = to_kebab_case(ep_name);
+            if k.is_empty() {
+                parsed.method.to_ascii_lowercase()
+            } else {
+                k
+            }
+        };
+        let is_duplicate = used_kebab.contains(&base_kebab);
+        let unique_kebab = deduplicate_name(&base_kebab, &mut used_kebab);
+        let command = format!("{server_cmd} {unique_kebab}");
+
+        if is_duplicate {
+            report.push_issue(
+                "warning",
+                server_name,
+                format!("endpoints.{ep_name}"),
+                format!(
+                    "Duplicate command `{server_cmd} {base_kebab}` auto-deduplicated to `{command}`"
+                ),
+                None,
+            );
+        }
+
+        let mut used_flags: HashSet<String> = HashSet::new();
+        used_flags.insert("help".to_string());
+        for pp in &parsed.path_params {
+            let flag_base = to_kebab_case(&pp.raw_name);
+            let flag_name = allocate_flag_name(&flag_base, "path", &mut used_flags);
+            if pp.raw_name != flag_name {
+                report.camel_case_flags.push(FlagMapping {
+                    server: server_name.to_string(),
+                    command: command.clone(),
+                    param: pp.raw_name.clone(),
+                    flag: format!("--{flag_name}"),
+                });
+            }
+        }
+        for qp in &parsed.query_params {
+            let flag_base = to_kebab_case(&qp.raw_name);
+            let flag_name = allocate_flag_name(&flag_base, "query", &mut used_flags);
+            if qp.raw_name != flag_name {
+                report.camel_case_flags.push(FlagMapping {
+                    server: server_name.to_string(),
+                    command: command.clone(),
+                    param: qp.raw_name.clone(),
+                    flag: format!("--{flag_name}"),
+                });
+            }
+        }
+    }
+
+    if report.filtered_write_ops > 0 {
+        report.push_issue(
+            "info",
+            server_name,
+            "config",
+            format!(
+                "{} mutating endpoint(s) filtered out by read-only mode",
+                report.filtered_write_ops
+            ),
+            Some(
+                "Pass --allow-writes or set `read_only: false` / `allow_methods` to expose write endpoints."
+                    .to_string(),
+            ),
+        );
+    }
+
+    report
 }
 
 fn matches_any_path(path: &str, patterns: &[&str]) -> bool {
@@ -3993,6 +5808,9 @@ components:
             include_tags: vec!["catalog".to_string()],
             include_paths: vec!["/v1/item*".to_string()],
             allow_private_net: false,
+            timeout_ms: None,
+            max_concurrency: None,
+            max_retries: None,
         };
         let compiled = CompiledOpenApi::compile(
             "shop",
@@ -4097,5 +5915,227 @@ components:
         let _ = fs::remove_file(&cache_file);
         let _ = fs::remove_file(&path);
         std::env::remove_var("NUCAGE_CACHE_TEST_TOKEN");
+    }
+
+    #[test]
+    fn rest_config_parses_endpoints_types_required_and_read_only() {
+        let json = r#"{
+            "base_url": "https://hn.algolia.com/api/v1/",
+            "endpoints": {
+                "search": "GET /search?query!&tags&numericFilters&hitsPerPage:int&score:float&active:bool",
+                "get_repo": "GET /repos/{owner}/{repo}",
+                "create_item": "POST /items?dryRun:bool"
+            }
+        }"#;
+        let cfg: RestConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.read_only);
+        assert!(!cfg.allow_private_net);
+
+        let compiled =
+            CompiledOpenApi::compile_rest("hn", &cfg, Duration::from_secs(5), 1024 * 1024).unwrap();
+        assert_eq!(compiled.base_url, "https://hn.algolia.com/api/v1");
+        // POST is filtered by read_only: true
+        assert_eq!(compiled.tools().len(), 2);
+
+        let search = compiled
+            .tools()
+            .iter()
+            .find(|t| t.command == "hn search")
+            .expect("hn search");
+        let q = search.params.iter().find(|p| p.name == "query").unwrap();
+        assert!(q.required);
+        assert_eq!(q.kind, "string");
+        let nf = search
+            .params
+            .iter()
+            .find(|p| p.name == "numeric-filters")
+            .unwrap();
+        assert!(!nf.required);
+        let hpp = search
+            .params
+            .iter()
+            .find(|p| p.name == "hits-per-page")
+            .unwrap();
+        assert_eq!(hpp.kind, "int");
+        let score = search.params.iter().find(|p| p.name == "score").unwrap();
+        assert_eq!(score.kind, "float");
+        let active = search.params.iter().find(|p| p.name == "active").unwrap();
+        assert_eq!(active.kind, "bool");
+
+        let get_repo = compiled
+            .tools()
+            .iter()
+            .find(|t| t.command == "hn get-repo")
+            .expect("hn get-repo");
+        assert_eq!(get_repo.params.len(), 2);
+        assert!(get_repo.params.iter().all(|p| p.required));
+
+        // Verify URL construction maps camelCase query params and blocks dot-segment traversal
+        let search_op = compiled.ops.get("hn_search").unwrap();
+        let mut args = Map::new();
+        args.insert("query".to_string(), Value::String("rust".to_string()));
+        args.insert(
+            "numeric-filters".to_string(),
+            Value::String("points>100".to_string()),
+        );
+        args.insert("hits-per-page".to_string(), Value::from(5));
+        let url = compiled.build_request_url(search_op, &args).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://hn.algolia.com/api/v1/search?query=rust&numericFilters=points%3E100&hitsPerPage=5"
+        );
+
+        let repo_op = compiled.ops.get("hn_get_repo").unwrap();
+        let mut bad_args = Map::new();
+        bad_args.insert("owner".to_string(), Value::String("..".to_string()));
+        bad_args.insert("repo".to_string(), Value::String("nucage".to_string()));
+        let err = compiled.build_request_url(repo_op, &bad_args).unwrap_err();
+        assert!(err.contains("dot-segment traversal"), "{err}");
+    }
+
+    #[test]
+    fn rate_limit_header_parsing_and_structured_json() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("3"));
+        headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        let rl = parse_rate_limit_headers_at(&headers, 1_700_000_000);
+        assert_eq!(rl.reset_in_secs, Some(3));
+        assert_eq!(rl.remaining, Some(0));
+        assert!(is_rate_limited_response(StatusCode::TOO_MANY_REQUESTS, &rl, ""));
+        assert!(is_rate_limited_response(StatusCode::FORBIDDEN, &rl, ""));
+
+        // HTTP-date Retry-After parsing (Wed, 21 Oct 2015 07:28:00 GMT == 1445412480)
+        assert_eq!(
+            parse_http_date_unix_secs("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(1_445_412_480)
+        );
+        assert_eq!(
+            parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_400),
+            Some(80)
+        );
+
+        // GitHub-style 403 via X-RateLimit-Reset + body text
+        let mut gh_headers = HeaderMap::new();
+        gh_headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        gh_headers.insert("x-ratelimit-reset", HeaderValue::from_static("1700001800"));
+        let gh_rl = parse_rate_limit_headers_at(&gh_headers, 1_700_000_000);
+        assert_eq!(gh_rl.reset_in_secs, Some(1800));
+        assert_eq!(gh_rl.remaining, Some(0));
+        assert!(is_rate_limited_response(
+            StatusCode::FORBIDDEN,
+            &gh_rl,
+            "API rate limit exceeded"
+        ));
+
+        let formatted = format_rate_limited_error("github", 403, Some(1800), Some(0));
+        let parsed: Value = serde_json::from_str(&formatted).unwrap();
+        assert_eq!(parsed["kind"], "rate_limited");
+        assert_eq!(parsed["upstream"], "github");
+        assert_eq!(parsed["status"], 403);
+        assert_eq!(parsed["reset_in_secs"], 1800);
+        assert_eq!(parsed["remaining"], 0);
+        assert!(parsed["hint"].as_str().unwrap().contains("Authorization"));
+    }
+
+    #[test]
+    fn host_http_client_enforces_allowlist_and_scheme() {
+        let client = HostHttpClient::new(
+            vec!["api.example.com".to_string(), "127.0.0.1".to_string()],
+            false,
+            Duration::from_secs(2),
+            1024 * 1024,
+            4,
+        )
+        .unwrap();
+
+        let err = client.get_raw("https://evil.example.org/secret").unwrap_err();
+        assert!(err.starts_with("sandbox: "), "{err}");
+
+        let scheme_err = client.get_raw("file:///etc/passwd").unwrap_err();
+        assert!(scheme_err.starts_with("sandbox: "), "{scheme_err}");
+    }
+
+    #[test]
+    fn validate_openapi_and_rest_reports_camel_case_and_issues() {
+        let spec = r##"{
+            "openapi": "3.0.3",
+            "info": {"title": "Demo", "version": "1.0"},
+            "servers": [{"url": "https://api.example.com"}],
+            "paths": {
+                "/items/{itemId}": {
+                    "get": {
+                        "parameters": [
+                            {"name": "numericFilters", "in": "query", "schema": {"type": "string"}}
+                        ],
+                        "responses": {"200": {"description": "ok"}}
+                    },
+                    "post": {
+                        "operationId": "createItem",
+                        "responses": {"201": {"description": "created"}}
+                    }
+                }
+            }
+        }"##;
+        let path = write_temp_spec("validate_test.json", spec);
+        let cfg = OpenApiConfig::from_spec(path.to_string_lossy(), true);
+        let report = validate_openapi_spec("demo", &cfg, 1024 * 1024);
+        assert!(report.valid);
+        assert_eq!(report.total_tools, 1);
+        assert_eq!(report.filtered_write_ops, 1);
+        assert!(report
+            .camel_case_flags
+            .iter()
+            .any(|m| m.param == "numericFilters" && m.flag == "--numeric-filters"));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("operationId")));
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.severity == "warning" && i.message.contains("Undeclared path parameter")));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gzip_decompression_roundtrip_and_bomb_protection() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // Default static headers include Accept-Encoding: gzip, unless overridden.
+        let (same, cross) = build_static_header_maps(&[]);
+        assert_eq!(same.get(ACCEPT_ENCODING).unwrap(), "gzip");
+        assert_eq!(cross.get(ACCEPT_ENCODING).unwrap(), "gzip");
+
+        let custom = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"), false)];
+        let (same_custom, cross_custom) = build_static_header_maps(&custom);
+        assert_eq!(same_custom.get(ACCEPT_ENCODING).unwrap(), "identity");
+        assert_eq!(cross_custom.get(ACCEPT_ENCODING).unwrap(), "identity");
+
+        // Content-Encoding detection handles case & comma-separated tokens.
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_ENCODING, HeaderValue::from_static("br, GZip"));
+        assert!(is_gzip_encoded(&h));
+        let mut h_plain = HeaderMap::new();
+        h_plain.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert!(!is_gzip_encoded(&h_plain));
+
+        // Normal gzip roundtrip succeeds within max_bytes.
+        let payload = br#"{"hello":"world","count":42}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        let decoded = decompress_gzip_bounded(&compressed, 1024).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Gzip bomb (small compressed payload expanding past max_bytes) is cleanly rejected.
+        let bomb_plain = vec![b'A'; 65_536];
+        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
+        bomb_enc.write_all(&bomb_plain).unwrap();
+        let bomb_gz = bomb_enc.finish().unwrap();
+        assert!(bomb_gz.len() < 512, "compressed bomb should be tiny");
+        let err = decompress_gzip_bounded(&bomb_gz, 4096).unwrap_err();
+        assert!(err.contains("exceeded max size (4096 bytes)"), "{err}");
     }
 }
