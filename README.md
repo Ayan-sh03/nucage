@@ -1,6 +1,6 @@
 # nucage
 
-`nucage` runs a sandboxed Nushell engine inside Rust and bridges upstream MCP servers.
+`nucage` runs a sandboxed Nushell engine inside Rust and bridges MCP servers, OpenAPI specs, and REST APIs.
 Instead of sending 100 tool schemas to an LLM, it exposes two tools: `search_tools` and `execute_nu`.
 The agent runs one Nushell pipeline, and `nucage` returns only the final JSON.
 
@@ -48,33 +48,35 @@ xychart-beta
 On the hardest 3-service join (`team_ops_summary`), `nucage` drops prompt tokens from 109,599 to 11,590 (-89.4%).
 On the 10-tool live LLM suite (`agent-bench`), `nucage` passes 6/6 with 0 errors in 31,572 prompt tokens (20.6% less vs Direct 39,765; 31.7% less vs OpenCode JS 46,231).
 
-### 6-task GitHub API benchmark
+### Live head-to-head vs `executor.sh` (`v1.6.11`, QuickJS/WASM)
 
-Run `./target/release/nucage bench` to measure tokens (`cl100k_base`), speed, and RSS against Node.js `v22.14.0`.
-Both `nucage` and JS Code Mode (`node:vm`) use the same tool index and a 10-second sandbox.
+Run `python3 bench/executor_vs_nucage.py` to test both runtimes live against the same local HTTP/1.1 REST API and 100/500-endpoint OpenAPI 3.0.3 specs.
 
-| Metric | Direct MCP | `nucage` (Nu) | JS (`node:vm`) | Nu vs others |
-|---|---:|---:|---:|---|
-| Schema tokens (6× turn-0) | 5,418 | 2,874 | 2,766 | 47.0% less vs Direct |
-| Script / arg tokens | 200 | **211** | 419 | **49.6% less vs JS** |
-| Tool output tokens | 7,602 | **149** | 149 | **98.0% less vs Direct** |
-| **Total context tokens** | **13,220** | **3,234** | **3,334** | **75.5% vs Direct, 3.0% vs JS** |
-| Agent turns (pass rate) | 12 (6/6) | **6 (6/6)** | 6 (6/6) | 2× fewer turns |
-| Warm p50 (6-task avg) | — | **168 µs** | 737 µs (537 µs in-V8) | **4.4× faster** |
-| Cold start — `1 + 1` p50 | — | **3.71 ms** | 21.54 ms | **5.8× faster** |
-| Cold start — `pr_triage` p50 | — | **3.45 ms** | 31.90 ms | **9.2× faster** |
-| Resident memory (RSS) | — | **9.6 MB** | 79.9 MB | **8.3× smaller** |
+| Metric | `nucage` | `executor v1.6.11` | `nucage` advantage |
+|---|---:|---:|---|
+| 100-op YAML startup (cold / cached) | **6.9 ms / 4.7 ms** | 968.1 ms / 582.8 ms | **140× / 124× faster** |
+| 500-op JSON startup (cold / cached) | **14.6 ms / 9.7 ms** | 1,334.3 ms / 563.2 ms | **91.6× / 58.0× faster** |
+| Warm MCP GET + filter (p50) | **0.80 ms** | 19.08 ms | **23.9× faster** |
+| Warm MCP 8-way parallel fan-out (p50) | **2.62 ms** | 41.86 ms | **16.0× faster** |
+| Warm MCP 1 MB array → `first 5` (p50) | **1.08 ms** | 38.75 ms | **35.9× faster** |
+| Warm MCP 5 MB array → `first 5` (p50) | **2.77 ms** (39 MB RSS) | crashed (194 ms, QuickJS GC abort) | **~70× faster, 0 crashes** |
+| Steady-state RSS (100 / 500 ops) | **19.3 / 27.5 MB** | 220.6 / 222.3 MB (daemon) | **8.1× – 11.4× smaller** |
+| Turn-0 schema tokens (100 / 500 ops) | **423 tok** (2 tools) | 2,330 tok (7 tools) | **5.5× fewer** |
+| Script code tokens (4 tasks) | **111 tok** (Nu) | 356 tok (JS/TS) | **-68.8% code tokens** |
 
-### Scale: 10–250 tools and 1–5 MB payloads
+### Micro-runtime, scale, and chaos (`nucage bench` & `nucage chaos`)
 
-Above 30 tools, `nucage` replaces inline signatures with short namespace summaries.
+Run `./target/release/nucage bench` against Node.js `v22.14.0` (`node:vm`) and `./target/release/nucage chaos` for the 8-scenario resilience battery (134/134 checks).
 
-| Tools (namespaces) | Direct tok | `nucage` tok | JS tok | Nu savings vs Direct |
-|---|---:|---:|---:|---:|
-| 10 (1) | 903 | 479 | 461 | 47.0% |
-| 50 (5) | 4,591 | 405 | 354 | 91.2% |
-| 100 (10) | 9,228 | 597 | 551 | **93.5%** |
-| 250 (25) | 23,298 | 1,185 | 1,155 | **94.9%** |
+| Metric | `nucage` (Nu) | Node.js `v22.14.0` (`node:vm`) | `nucage` vs Node |
+|---|---:|---:|---|
+| 6-task total context tokens | **3,234** (211 code tok) | 3,334 (419 code tok) | **-49.6% code tok** (-75.5% vs Direct) |
+| Warm execution p50 (cached / uncached) | **20 µs** / **49 µs** | 740 µs (528 µs in-V8) | **37× / 15× faster** |
+| 250-tool catalog exec p50 (cached) | **14 µs** | 691 µs (498 µs in-V8) | **49× faster** |
+| 20 MB short-circuit (`first 5`, preloaded) | **10 µs** | 1.86 ms | **186× faster** |
+| 50 MB runaway output → 32 KiB cap | **137 µs** (0 MB RSS delta) | — | valid UTF-8 JSON |
+| 16-thread concurrent throughput | **87,155 QPS** (p50 31 µs) | — | 2,000/2,000 pass |
+| Cold start (`pr_triage`) / RSS | **3.89 ms** / **11.0 MB** | 32.24 ms / 81.0 MB | **8.3× faster / 7.4× smaller** |
 
 ```mermaid
 xychart-beta
@@ -85,13 +87,8 @@ xychart-beta
     line [479, 405, 597, 1185]
 ```
 
-| Payload (rows) | Direct tok | `nucage` tok | JS tok | Nu savings | Nu p50 | JS p50 (in-V8) |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 MB (2,147) | 257,260 | **619** | 650 | **99.76%** | 7.80 ms (128 MB/s) | 1.48 ms (0.89 ms) |
-| 5 MB (10,726) | 1,281,593 | **619** | 650 | **99.95%** | 48.50 ms (103 MB/s) | 2.14 ms (1.81 ms) |
-
-JS runs faster on 1–5 MB payloads because V8 filters pre-parsed objects.
-`nucage` converts each JSON row into typed Nushell values on every call.
+On full-DOM `JSON.parse` + full sort over 5–20 MB payloads, V8 JIT remains faster than full-table Nu sorting (`nucage bench --scale` reports both honestly).
+On lazy `first N` pipelines, `nucage` deserializes JSON array elements one-by-one straight into Nushell values (`NuValueSeed`) and stops immediately.
 
 ## Quick start
 
@@ -101,78 +98,104 @@ Install Rust 1.90 or newer, then build the release binary:
 cargo build --release
 ```
 
-Run a Nushell pipeline from a string, a file, or stdin:
+### 1. Zero-config live REST queries (`--allow-host`, no spec needed)
+
+Grant read-only `http get` access to exact domains without writing an OpenAPI file:
 
 ```bash
-./target/release/nucage exec --script 'github list-prs --repo "acme/api" --state open | where not draft | first 5 | select number title author'
-./target/release/nucage exec --file script.nu
-echo '1 + 2' | ./target/release/nucage exec
+./target/release/nucage exec \
+  --allow-host api.openalex.org \
+  --timeout-secs 20 \
+  --audit \
+  --script 'http get "https://api.openalex.org/works?per-page=3" | get results | select title cited_by_count'
 ```
 
-List or search the tool catalog:
+`--allow-host` uses HTTP/2 + bomb-safe `gzip`, enforces SSRF checks, and blocks every unlisted host.
+`--audit` prints compact JSON metrics (`upstream_calls`, `hosts`, `response_bytes`, `output_bytes`, `elapsed_ms`) to stderr while stdout stays pure JSON.
+
+### 2. Read-only local files (`--input`, keeps `open` blocked)
+
+Preload host files (JSON, YAML, CSV, or text, up to 16 MiB) into immutable `$inputs.<name>`:
 
 ```bash
-./target/release/nucage tools
-./target/release/nucage tools pr
+./target/release/nucage exec \
+  --input report=@report.json \
+  --input rows=@metrics.csv \
+  --input tag=v1 \
+  --script '{tag: $inputs.tag, total: ($inputs.rows | length), first_row: ($inputs.report | first)}'
 ```
 
-Start the MCP server over stdio:
+### 3. OpenAPI specs (`--openapi`) and lightweight `"type": "rest"` configs
+
+Load any OpenAPI 3.0/3.1 JSON or YAML file or URL directly (defaults to `read_only: true`, GET/HEAD only; pass `--allow-writes` to enable mutations):
 
 ```bash
-./target/release/nucage mcp --mode nu      # Exposes search_tools and execute_nu
-./target/release/nucage mcp --mode direct  # Exposes every upstream tool directly
+./target/release/nucage tools --openapi petstore.yaml --validate
+./target/release/nucage tools --openapi petstore.yaml --example
+./target/release/nucage exec --openapi gh=github-openapi.json --timeout-secs 20 --file query.nu
+./target/release/nucage mcp --mode nu --openapi petstore.yaml
 ```
 
-Run the benchmark suite:
-
-```bash
-./target/release/nucage bench                      # Runs 6-task and scale benchmarks
-./target/release/nucage bench --scale              # Runs only the scale benchmark
-./target/release/nucage bench --no-scale           # Runs only the 6-task benchmark
-./target/release/nucage agent-bench                # Runs 10-tool live LLM benchmark
-./target/release/nucage agent-bench --suite real   # Runs 60-tool live LLM benchmark
-```
-
-## Upstream MCP servers
-
-Define `stdio` or Streamable `http` servers in a JSON file:
+Or mix MCP (`stdio`, `http`), OpenAPI (`openapi`), and 5-line REST shorthand (`rest`) in one `upstreams.json`:
 
 ```json
 {
   "servers": {
+    "hn": {
+      "type": "rest",
+      "base_url": "https://hn.algolia.com/api/v1",
+      "timeout_ms": 15000,
+      "max_concurrency": 6,
+      "endpoints": {
+        "search": "GET /search?query&tags&numericFilters&hitsPerPage:int"
+      }
+    },
+    "github": {
+      "type": "openapi",
+      "spec": "https://example.com/openapi.json",
+      "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" },
+      "read_only": true,
+      "max_concurrency": 4,
+      "max_retries": 1
+    },
     "everything": {
       "type": "stdio",
       "command": ["npx", "-y", "@modelcontextprotocol/server-everything"]
     },
-    "remote": {
+    "remote_mcp": {
       "type": "http",
       "url": "https://example.com/mcp",
-      "headers": {
-        "Authorization": "Bearer YOUR_TOKEN"
-      }
+      "headers": { "Authorization": "Bearer ${MCP_TOKEN}" }
     }
   }
 }
 ```
 
-Pass the config file with `--upstreams`:
+Pass `--upstreams upstreams.json` to `tools`, `exec`, or `mcp`.
+`${ENV_VAR}` values resolve on the host, never enter `$env`, and are `[REDACTED]` in error responses.
+HTTP 429 and rate-limit 403 responses retry short (`<= 3s`) `GET`/`HEAD` backoffs or return structured `{"kind":"rate_limited","reset_in_secs":...,"hint":...}`.
+
+### 4. MCP server and benchmarks
 
 ```bash
-./target/release/nucage tools --upstreams examples/upstreams.json
-./target/release/nucage exec --upstreams examples/upstreams.json --script 'everything echo --message "hello"'
-./target/release/nucage mcp --mode nu --upstreams examples/upstreams.json
+./target/release/nucage mcp --mode nu --upstreams examples/upstreams.json --timeout-secs 20
+./target/release/nucage bench                      # 6-task + scale benchmarks
+./target/release/nucage chaos                      # 8-scenario security & DoS battery
+./target/release/nucage agent-bench --suite real   # 60-tool live LLM benchmark
 ```
 
-`nucage` reads `tools/list` from each server and registers tools under that server name.
-Each upstream tool call times out after 15 seconds by default.
-Set `NUCAGE_UPSTREAM_TIMEOUT_SECS` to change the upstream timeout.
+## Nushell quick tips
+
+- **`first` vs `first N`**: `first` returns one record; `first 1` returns a 1-element list.
+- **Parallel I/O**: `par-each` defaults to 16 threads (capped `1..=32`) — flatten independent API calls into one `par-each` wave.
+- **Empty-list math & missing fields**: guard empty lists (`if ($x | is-empty) { 0 } else { $x | math sum }`) and use optional access (`$row.field? | default 0`).
+- **Flag names**: camelCase OpenAPI/REST params map to `--kebab-case` (for example, `numericFilters` becomes `--numeric-filters`).
 
 ## Sandbox rules
 
 `nucage` runs Nushell in-process and never spawns a `nu` subprocess.
 
-- **Pure allowlist**: The engine adds only pure data commands (`where`, `select`, `sort-by`, `group-by`, `par-each`, `join`, `math *`, `str *`). It excludes file, process, network, and plugin commands.
-- **Pre-parse and AST blocks**: A pre-parse check rejects `use`, `source`, `source-env`, `overlay`, and `export`. An AST walker rejects external calls (`^cmd`) and file redirections (`o>`, `e>`, `o+e>`).
-- **Hard timeout**: Nushell `Signals` stop any script after 10 seconds with zero leftover CPU use.
-- **Output cap**: `nucage` truncates output past 32 KiB on UTF-8 boundaries and returns valid JSON.
-- **Clean state**: Every call runs on a fresh `Stack` and returns structured `miette` error diagnostics.
+- **Pure allowlist**: registers only audited data commands (`where`, `select`, `sort-by`, `group-by`, `par-each`, `join`, `math *`, `str *`). No filesystem, process, plugin, or default network commands exist in `EngineState`.
+- **Pre-parse and AST blocks**: rejects `use`, `source`, `source-env`, `overlay`, `export`, external calls (`^cmd`), and file redirections (`o>`, `e>`, `o+e>`).
+- **Hard limits**: Nushell `Signals` stop scripts after `--timeout-secs` / `NUCAGE_TIMEOUT_SECS` (default 10s) with structured `kind: "timeout"` JSON and zero CPU leak; `AllocGuard`/`AllocDebugger` cap memory bombs across Rayon threads (`4 MiB` strings / `250k` items); recursion depth caps at 64; output caps at 32 KiB valid UTF-8 JSON.
+- **SSRF and path guards**: HTTP/OpenAPI calls block loopback, RFC1918, and cloud metadata IPs (`169.254/16`, including via 302 redirects) unless `--allow-private-net` / `NUCAGE_ALLOW_PRIVATE_NET=1` is set, and reject path-traversal dot segments (`..`, `.`).
