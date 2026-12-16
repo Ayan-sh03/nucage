@@ -1,5 +1,10 @@
 use crate::data::{Catalog, ToolDef, ToolRegistry};
-use crate::value::{nu_to_json, write_pipeline_json_bounded, PipelineJsonError};
+use crate::openapi::{HostHttpClient, OpenApiResponse};
+use crate::upstream::MAX_UPSTREAM_BYTES;
+use crate::value::{
+    json_bytes_to_pipeline, json_to_nu_owned, nu_to_json, write_pipeline_json_bounded,
+    PipelineJsonError,
+};
 use anyhow::{anyhow, Result};
 use nu_engine::{eval_block, get_eval_block, redirect_env, CallExt};
 use nu_parser::{lex, parse, TokenContents};
@@ -11,8 +16,8 @@ use nu_protocol::debugger::{DebugContext, Debugger, NoopDebugger, WithDebug};
 use nu_protocol::engine::{Call, Closure, Command, EngineState, Stack, StateWorkingSet};
 use nu_protocol::ir::{Instruction, IrBlock};
 use nu_protocol::{
-    BlockId, Category, IntoPipelineData, ParseError, PipelineData, PipelineExecutionData, RegId,
-    ShellError, Signals, Signature, Span, SyntaxShape, Type, Value,
+    BlockId, Category, IntoPipelineData, ParseError, PipelineData, PipelineExecutionData, Record,
+    RegId, ShellError, Signals, Signature, Span, SyntaxShape, Type, Value, VarId,
 };
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
@@ -37,6 +42,8 @@ const RECURSION_LIMIT: i64 = 64;
 const MAX_NESTING_DEPTH: usize = 128;
 const MAX_ALLOC_STRING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ALLOC_LIST_LEN: usize = 250_000;
+const DEFAULT_IO_PAR_EACH_THREADS: usize = 16;
+const MAX_IO_PAR_EACH_THREADS: usize = 32;
 
 #[derive(Clone, Copy)]
 enum ParamKind {
@@ -59,6 +66,7 @@ struct ApiCommandInner {
     signature: Signature,
     params: Box<[ParamSpec]>,
     registry: Arc<ToolRegistry>,
+    audit_table: Arc<AuditTable>,
 }
 
 /// A tool from the upstream catalog, registered as a typed Nushell command.
@@ -70,7 +78,7 @@ struct ApiCommandInner {
 struct ApiCommand(Arc<ApiCommandInner>);
 
 impl ApiCommand {
-    fn new(def: ToolDef, registry: Arc<ToolRegistry>) -> Self {
+    fn new(def: ToolDef, registry: Arc<ToolRegistry>, audit_table: Arc<AuditTable>) -> Self {
         let mut sig = Signature::build(def.command.clone())
             .description(def.description.clone())
             .category(Category::Experimental);
@@ -97,6 +105,7 @@ impl ApiCommand {
             signature,
             params: params.into_boxed_slice(),
             registry,
+            audit_table,
         }))
     }
 }
@@ -166,6 +175,7 @@ impl Command for ApiCommand {
             }
         }
 
+        let _audit_guard = AuditThreadGuard::enter(inner.audit_table.lookup_for_engine(engine_state));
         inner
             .registry
             .call_nu(
@@ -181,6 +191,97 @@ impl Command for ApiCommand {
                 help: None,
                 inner: vec![],
             })
+    }
+}
+
+/// Opt-in read-only `http get` command registered ONLY when `--allow-host` is configured.
+///
+/// Backed by `HostHttpClient` which enforces host allowlisting, DNS-resolved SSRF
+/// checks, redirect host/IP validation, per-host concurrency limits, and bounded reads.
+#[derive(Clone)]
+struct HttpGet {
+    client: Arc<HostHttpClient>,
+    signature: Signature,
+    audit_table: Arc<AuditTable>,
+}
+
+impl HttpGet {
+    fn new(client: Arc<HostHttpClient>, audit_table: Arc<AuditTable>) -> Self {
+        let signature = Signature::build("http get")
+            .required(
+                "url",
+                SyntaxShape::String,
+                "URL to fetch (must match an allowlisted --allow-host entry)",
+            )
+            .description("Perform a read-only HTTP GET request to an allowlisted host.")
+            .input_output_type(Type::Nothing, Type::Any)
+            .category(Category::Experimental);
+        Self {
+            client,
+            signature,
+            audit_table,
+        }
+    }
+}
+
+impl Command for HttpGet {
+    fn name(&self) -> &str {
+        "http get"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "Perform a read-only HTTP GET request to an allowlisted host."
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let url: String = call.req(engine_state, stack, 0)?;
+        let _audit_guard = AuditThreadGuard::enter(self.audit_table.lookup_for_engine(engine_state));
+        let response = self.client.get_raw(&url).map_err(|e| {
+            let msg = if e.trim_start().starts_with("sandbox: ") {
+                serde_json::json!({
+                    "kind": "sandbox_error",
+                    "message": e,
+                })
+                .to_string()
+            } else {
+                e
+            };
+            ShellError::GenericError {
+                error: "http get failed".into(),
+                msg,
+                span: Some(call.head),
+                help: None,
+                inner: vec![],
+            }
+        })?;
+
+        match response {
+            OpenApiResponse::Empty => Ok(PipelineData::value(Value::nothing(call.head), None)),
+            OpenApiResponse::Text(text) => {
+                Ok(PipelineData::value(Value::string(text, call.head), None))
+            }
+            OpenApiResponse::JsonBytes(bytes) => {
+                json_bytes_to_pipeline(bytes, call.head, engine_state.signals().clone()).map_err(
+                    |e| ShellError::GenericError {
+                        error: "http get decode failed".into(),
+                        msg: e,
+                        span: Some(call.head),
+                        help: None,
+                        inner: vec![],
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -418,6 +519,122 @@ impl<C: Command + Clone + 'static> Command for BoundedMaterializingCommand<C> {
     ) -> Result<PipelineData, ShellError> {
         let bounded = cap_materializing_input(self.0.name(), engine_state, call.head, input)?;
         self.0.run(engine_state, stack, call, bounded)
+    }
+}
+
+/// I/O-aware wrapper around `nu_command::ParEach` that defaults `--threads` to
+/// `16` (instead of Rayon's `num_cpus`, which stalls 6–8 concurrent HTTP calls into
+/// multiple waves on 4-vCPU hosts) and caps any explicit `--threads` to `1..=32`
+/// to prevent thread-bomb DoS.
+#[derive(Clone)]
+struct IoParEach(nu_command::ParEach);
+
+impl Command for IoParEach {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn signature(&self) -> Signature {
+        self.0.signature()
+    }
+
+    fn description(&self) -> &str {
+        self.0.description()
+    }
+
+    fn extra_description(&self) -> &str {
+        self.0.extra_description()
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let closure: Value = call.req(engine_state, stack, 0)?;
+        let requested_threads: Option<i64> = call.get_flag(engine_state, stack, "threads")?;
+        let keep_order = call.has_flag(engine_state, stack, "keep-order")?;
+
+        let mut effective_threads = match requested_threads {
+            Some(n) => n.clamp(1, MAX_IO_PAR_EACH_THREADS as i64) as usize,
+            None => DEFAULT_IO_PAR_EACH_THREADS,
+        };
+        if let PipelineData::Value(Value::List { ref vals, .. }, _) = input {
+            effective_threads = effective_threads.min(vals.len().max(1));
+        }
+
+        let mut builder = nu_protocol::ir::Call::build(call.decl_id, call.head);
+        builder.add_positional(stack, closure.span(), closure);
+        builder.add_named(
+            stack,
+            "threads",
+            "t",
+            call.head,
+            Value::int(effective_threads as i64, call.head),
+        );
+        if keep_order {
+            builder.add_flag(stack, "keep-order", "k", call.head);
+        }
+        builder.with(stack, |stack, delegated_call| {
+            self.0.run(engine_state, stack, delegated_call, input)
+        })
+    }
+}
+
+/// Safe wrapper around `nu_command::MathMedian` that rejects empty lists/streams
+/// with a clean `ShellError` instead of panicking on `len - 1` underflow in `nu-command`.
+#[derive(Clone)]
+struct SafeMathMedian(nu_command::MathMedian);
+
+impl Command for SafeMathMedian {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn signature(&self) -> Signature {
+        self.0.signature()
+    }
+
+    fn description(&self) -> &str {
+        self.0.description()
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let empty_err = || ShellError::GenericError {
+            error: "empty input".into(),
+            msg: "math median received an empty list".into(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        };
+        let input = match input {
+            PipelineData::Empty => return Err(empty_err()),
+            PipelineData::Value(Value::List { ref vals, .. }, _) if vals.is_empty() => {
+                return Err(empty_err());
+            }
+            PipelineData::ListStream(stream, meta) => {
+                let signals = engine_state.signals().clone();
+                let mut iter = stream.into_iter();
+                let Some(first) = iter.next() else {
+                    return Err(empty_err());
+                };
+                PipelineData::list_stream(
+                    nu_protocol::ListStream::new(std::iter::once(first).chain(iter), span, signals),
+                    meta,
+                )
+            }
+            other => other,
+        };
+        self.0.run(engine_state, stack, call, input)
     }
 }
 
@@ -699,12 +916,218 @@ fn script_needs_closure_debugger(ws: &StateWorkingSet) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExecOptions {
+    pub timeout: Option<Duration>,
+    pub inputs: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExecAudit {
+    pub upstream_calls: usize,
+    pub hosts: Vec<String>,
+    pub response_bytes: usize,
+    pub output_bytes: usize,
+    pub elapsed_ms: u128,
+    pub truncated: bool,
+}
+
 #[derive(Debug)]
 pub struct ExecOutcome {
     pub value: JsonValue,
     pub json: String,
     pub truncated: bool,
     pub elapsed_ms: u128,
+    pub audit: ExecAudit,
+}
+
+struct AuditSlot {
+    /// Unique pointer key (`Arc::as_ptr(&engine_state.debugger) as usize`), 0 when inactive.
+    token: AtomicUsize,
+    /// Monotonic generation guard so late worker threads cannot pollute a reused slot.
+    generation: AtomicU64,
+    upstream_calls: AtomicUsize,
+    response_bytes: AtomicUsize,
+    has_hosts: AtomicBool,
+    hosts: Mutex<Vec<String>>,
+    /// Pre-allocated ZST `NoopDebugger` reused on the fast path (`!needs_debugger`).
+    noop_debugger: Arc<Mutex<Box<dyn Debugger>>>,
+}
+
+impl AuditSlot {
+    fn new() -> Self {
+        Self {
+            token: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            upstream_calls: AtomicUsize::new(0),
+            response_bytes: AtomicUsize::new(0),
+            has_hosts: AtomicBool::new(false),
+            hosts: Mutex::new(Vec::new()),
+            noop_debugger: Arc::new(Mutex::new(Box::new(NoopDebugger))),
+        }
+    }
+}
+
+struct AuditTable {
+    slots: [AuditSlot; MAX_CONCURRENT_EXECS],
+    next_gen: AtomicU64,
+}
+
+impl AuditTable {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AuditSlot::new()),
+            next_gen: AtomicU64::new(1),
+        }
+    }
+
+    fn noop_debugger(&self, idx: usize) -> Arc<Mutex<Box<dyn Debugger>>> {
+        self.slots[idx].noop_debugger.clone()
+    }
+
+    fn activate(self: &Arc<Self>, idx: usize, token: usize) -> AuditSlotGuard {
+        let slot = &self.slots[idx];
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        slot.upstream_calls.store(0, Ordering::Relaxed);
+        slot.response_bytes.store(0, Ordering::Relaxed);
+        if slot.has_hosts.swap(false, Ordering::AcqRel) {
+            slot.hosts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        slot.generation.store(generation, Ordering::Release);
+        slot.token.store(token, Ordering::Release);
+        AuditSlotGuard {
+            table: Arc::clone(self),
+            idx,
+        }
+    }
+
+    fn lookup_for_engine(self: &Arc<Self>, engine_state: &EngineState) -> Option<AuditHandle> {
+        let token = Arc::as_ptr(&engine_state.debugger) as usize;
+        if token == 0 {
+            return None;
+        }
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.token.load(Ordering::Acquire) == token {
+                let generation = slot.generation.load(Ordering::Acquire);
+                if slot.token.load(Ordering::Acquire) == token {
+                    return Some(AuditHandle {
+                        table: Arc::clone(self),
+                        idx,
+                        generation,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+struct AuditSlotGuard {
+    table: Arc<AuditTable>,
+    idx: usize,
+}
+
+impl AuditSlotGuard {
+    fn snapshot(&self, output_bytes: usize, elapsed_ms: u128, truncated: bool) -> ExecAudit {
+        let slot = &self.table.slots[self.idx];
+        let upstream_calls = slot.upstream_calls.load(Ordering::Acquire);
+        let response_bytes = slot.response_bytes.load(Ordering::Acquire);
+        let hosts = if slot.has_hosts.load(Ordering::Acquire) {
+            let mut h = slot.hosts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            h.sort();
+            h
+        } else {
+            Vec::new()
+        };
+        ExecAudit {
+            upstream_calls,
+            hosts,
+            response_bytes,
+            output_bytes,
+            elapsed_ms,
+            truncated,
+        }
+    }
+}
+
+impl Drop for AuditSlotGuard {
+    fn drop(&mut self) {
+        let slot = &self.table.slots[self.idx];
+        slot.token.store(0, Ordering::Release);
+        slot.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Thread-safe handle to the currently active execution's `ExecAudit` accumulator.
+///
+/// Safe to clone and move across async tasks or worker threads; stale handles
+/// after execution completion become no-ops.
+#[derive(Clone)]
+pub struct AuditHandle {
+    table: Arc<AuditTable>,
+    idx: usize,
+    generation: u64,
+}
+
+impl AuditHandle {
+    pub fn record(&self, host: Option<&str>, response_bytes: usize) {
+        let slot = &self.table.slots[self.idx];
+        if slot.generation.load(Ordering::Acquire) != self.generation {
+            return;
+        }
+        slot.upstream_calls.fetch_add(1, Ordering::AcqRel);
+        slot.response_bytes
+            .fetch_add(response_bytes, Ordering::AcqRel);
+        if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
+            let normalized = h.to_ascii_lowercase();
+            let mut hosts = slot.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.generation.load(Ordering::Acquire) == self.generation
+                && !hosts.iter().any(|existing| existing == &normalized)
+            {
+                hosts.push(normalized);
+                slot.has_hosts.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_AUDIT: RefCell<Option<AuditHandle>> = const { RefCell::new(None) };
+}
+
+struct AuditThreadGuard {
+    prev: Option<AuditHandle>,
+}
+
+impl AuditThreadGuard {
+    fn enter(handle: Option<AuditHandle>) -> Self {
+        let prev = CURRENT_AUDIT.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), handle));
+        Self { prev }
+    }
+}
+
+impl Drop for AuditThreadGuard {
+    fn drop(&mut self) {
+        CURRENT_AUDIT.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Capture the active execution's `AuditHandle` on the current thread (e.g. before
+/// spawning async work onto another runtime thread).
+pub fn current_audit_handle() -> Option<AuditHandle> {
+    CURRENT_AUDIT.with(|cell| cell.borrow().clone())
+}
+
+/// Record an upstream call (host + raw response bytes) into the active execution's
+/// `ExecAudit`. Safe to invoke from synchronous callers and `par-each` Rayon workers.
+pub fn record_upstream_audit(host: Option<&str>, response_bytes: usize) {
+    CURRENT_AUDIT.with(|cell| {
+        if let Some(handle) = cell.borrow().as_ref() {
+            handle.record(host, response_bytes);
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -791,16 +1214,21 @@ enum EvalError {
 const SLOT_FREE: u64 = 0;
 const SLOT_LOCKED: u64 = u64::MAX;
 
+struct WatchdogTarget {
+    interrupt: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+}
+
 struct WatchdogSlot {
     deadline_ms: AtomicU64,
-    interrupt: Mutex<Option<Arc<AtomicBool>>>,
+    target: Mutex<Option<WatchdogTarget>>,
 }
 
 impl WatchdogSlot {
     fn new() -> Self {
         Self {
             deadline_ms: AtomicU64::new(SLOT_FREE),
-            interrupt: Mutex::new(None),
+            target: Mutex::new(None),
         }
     }
 }
@@ -820,6 +1248,7 @@ struct WatchdogGuard {
     shared: Arc<WatchdogShared>,
     idx: usize,
     interrupt: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
 }
 
 impl Drop for WatchdogGuard {
@@ -827,8 +1256,8 @@ impl Drop for WatchdogGuard {
         let slot = &self.shared.slots[self.idx];
         slot.deadline_ms.store(SLOT_LOCKED, Ordering::Release);
         {
-            let mut flag = slot.interrupt.lock().unwrap_or_else(|e| e.into_inner());
-            *flag = None;
+            let mut target = slot.target.lock().unwrap_or_else(|e| e.into_inner());
+            *target = None;
         }
         slot.deadline_ms.store(SLOT_FREE, Ordering::Release);
         self.shared.active.fetch_sub(1, Ordering::Release);
@@ -886,10 +1315,11 @@ impl Watchdog {
                         for slot in &bg.slots {
                             let d = slot.deadline_ms.load(Ordering::Acquire);
                             if d != SLOT_FREE && d != SLOT_LOCKED && now_ms >= d {
-                                let guard = slot.interrupt.lock().unwrap_or_else(|e| e.into_inner());
+                                let guard = slot.target.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.deadline_ms.load(Ordering::Acquire) == d {
-                                    if let Some(flag) = guard.as_ref() {
-                                        flag.store(true, Ordering::Release);
+                                    if let Some(target) = guard.as_ref() {
+                                        target.timed_out.store(true, Ordering::Release);
+                                        target.interrupt.store(true, Ordering::Release);
                                     }
                                 }
                             }
@@ -921,12 +1351,16 @@ impl Watchdog {
                 .is_ok()
             {
                 let interrupt = Arc::new(AtomicBool::new(false));
+                let timed_out = Arc::new(AtomicBool::new(false));
                 let now_ms = self.shared.epoch.elapsed().as_millis() as u64;
                 let timeout_ms = (timeout.as_millis() as u64).max(1);
                 let deadline = now_ms.saturating_add(timeout_ms).clamp(1, SLOT_LOCKED - 1);
                 {
-                    let mut flag = slot.interrupt.lock().unwrap_or_else(|e| e.into_inner());
-                    *flag = Some(interrupt.clone());
+                    let mut target = slot.target.lock().unwrap_or_else(|e| e.into_inner());
+                    *target = Some(WatchdogTarget {
+                        interrupt: interrupt.clone(),
+                        timed_out: timed_out.clone(),
+                    });
                 }
                 slot.deadline_ms.store(deadline, Ordering::Release);
                 self.shared.active.fetch_add(1, Ordering::Release);
@@ -942,6 +1376,7 @@ impl Watchdog {
                     shared: self.shared.clone(),
                     idx,
                     interrupt,
+                    timed_out,
                 });
             }
         }
@@ -972,6 +1407,12 @@ pub struct Sandbox {
     /// Lean base engine state with an empty `scope` frame so per-call cloning is
     /// O(1) even with hundreds of registered tools.
     eval_base: EngineState,
+    /// Pre-declared read-only `$inputs` variable ID bound per call on `Stack`.
+    inputs_var_id: VarId,
+    /// Pre-allocated empty record reused when `ExecOptions.inputs` is `None`.
+    empty_inputs: Value,
+    default_timeout: Duration,
+    audit_table: Arc<AuditTable>,
     registry: Arc<ToolRegistry>,
     catalog: Catalog,
     cache: ScriptCache,
@@ -984,7 +1425,55 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    /// Read default execution timeout from `NUCAGE_TIMEOUT_SECS` (clamped to
+    /// `1..=3600` seconds), falling back to `TIMEOUT` (10s).
+    pub fn default_timeout() -> Duration {
+        const MIN_TIMEOUT_SECS: u64 = 1;
+        const MAX_TIMEOUT_SECS: u64 = 3600;
+        std::env::var("NUCAGE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)))
+            .unwrap_or(TIMEOUT)
+    }
+
     pub fn new(registry: Arc<ToolRegistry>, catalog: Catalog) -> Result<Self> {
+        Self::with_allowed_hosts(
+            registry,
+            catalog,
+            Vec::new(),
+            false,
+            Self::default_timeout(),
+        )
+    }
+
+    pub fn with_allowed_hosts(
+        registry: Arc<ToolRegistry>,
+        catalog: Catalog,
+        allowed_hosts: Vec<String>,
+        allow_private_net: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let allowed_hosts: Vec<String> = allowed_hosts
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+
+        let http_client = if allowed_hosts.is_empty() {
+            None
+        } else {
+            Some(Arc::new(HostHttpClient::new(
+                allowed_hosts,
+                allow_private_net,
+                timeout,
+                MAX_UPSTREAM_BYTES,
+                8,
+            )?))
+        };
+
+        let audit_table = Arc::new(AuditTable::new());
+
         // Build from a bare EngineState instead of `nu_cmd_lang::create_default_context()`
         // so file-loading and module/overlay/extern declarations (`use`, `module`,
         // `overlay*`, `export*`, `extern`, `source`, `source-env`, `hide-env`, `scope*`)
@@ -995,8 +1484,13 @@ impl Sandbox {
         config.recursion_limit = RECURSION_LIMIT;
         engine_state.config = Arc::new(config);
 
-        let delta = {
+        let (delta, inputs_var_id) = {
             let mut working_set = StateWorkingSet::new(&engine_state);
+
+            // Pre-declare read-only `$inputs` so scripts can read host-preloaded data
+            // (`$inputs.<name>`) while `open`/`save` remain completely blocked.
+            let inputs_var_id =
+                working_set.add_variable(b"$inputs".to_vec(), Span::unknown(), Type::Any, false);
 
             macro_rules! bind {
                 ( $( $command:expr ),* $(,)? ) => {
@@ -1061,7 +1555,7 @@ impl Sandbox {
                 nu_command::Last,
                 nu_command::Length,
                 nu_command::Merge,
-                nu_command::ParEach,
+                IoParEach(nu_command::ParEach),
                 nu_command::Prepend,
                 nu_command::Reduce,
                 nu_command::Reject,
@@ -1089,7 +1583,7 @@ impl Sandbox {
                 nu_command::MathCeil,
                 nu_command::MathFloor,
                 nu_command::MathMax,
-                nu_command::MathMedian,
+                SafeMathMedian(nu_command::MathMedian),
                 nu_command::MathMin,
                 nu_command::MathRound,
                 nu_command::MathSum,
@@ -1114,10 +1608,18 @@ impl Sandbox {
             };
 
             for def in &catalog.tools {
-                working_set.add_decl(Box::new(ApiCommand::new(def.clone(), registry.clone())));
+                working_set.add_decl(Box::new(ApiCommand::new(
+                    def.clone(),
+                    registry.clone(),
+                    audit_table.clone(),
+                )));
             }
 
-            working_set.render()
+            if let Some(client) = http_client {
+                working_set.add_decl(Box::new(HttpGet::new(client, audit_table.clone())));
+            }
+
+            (working_set.render(), inputs_var_id)
         };
 
         engine_state
@@ -1133,6 +1635,10 @@ impl Sandbox {
         Ok(Self {
             parse_engine: engine_state,
             eval_base,
+            inputs_var_id,
+            empty_inputs: Value::record(Record::new(), Span::unknown()),
+            default_timeout: timeout,
+            audit_table,
             registry,
             catalog,
             cache: ScriptCache::new(),
@@ -1164,35 +1670,48 @@ impl Sandbox {
     }
 
     pub fn execute(&self, script: &str) -> Result<ExecOutcome> {
-        self.execute_impl(script, true, TIMEOUT)
+        self.execute_with_options(script, ExecOptions::default())
     }
 
     pub fn execute_uncached(&self, script: &str) -> Result<ExecOutcome> {
-        self.execute_impl(script, false, TIMEOUT)
+        self.execute_impl(script, false, ExecOptions::default())
     }
 
     pub fn execute_with_timeout(&self, script: &str, timeout: Duration) -> Result<ExecOutcome> {
-        self.execute_impl(script, true, timeout)
+        self.execute_with_options(
+            script,
+            ExecOptions {
+                timeout: Some(timeout),
+                inputs: None,
+            },
+        )
+    }
+
+    pub fn execute_with_options(&self, script: &str, opts: ExecOptions) -> Result<ExecOutcome> {
+        self.execute_impl(script, true, opts)
     }
 
     fn execute_impl(
         &self,
         script: &str,
         use_cache: bool,
-        timeout: Duration,
+        opts: ExecOptions,
     ) -> Result<ExecOutcome> {
         self.exec_total.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
+        let timeout = opts.timeout.unwrap_or(self.default_timeout);
         tracing::info!(script_bytes = script.len(), "execute_nu start");
-        let result = self.execute_inner(script, use_cache, timeout, started);
+        let result = self.execute_inner(script, use_cache, timeout, opts.inputs, started);
         match &result {
             Ok(out) => {
                 if out.truncated {
                     self.truncated_count.fetch_add(1, Ordering::Relaxed);
                 }
                 tracing::info!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    elapsed_ms = out.elapsed_ms as u64,
                     output_bytes = out.json.len(),
+                    upstream_calls = out.audit.upstream_calls,
+                    response_bytes = out.audit.response_bytes,
                     truncated = out.truncated,
                     "execute_nu ok"
                 );
@@ -1301,6 +1820,7 @@ impl Sandbox {
         script: &str,
         use_cache: bool,
         timeout: Duration,
+        inputs: Option<JsonValue>,
         started: Instant,
     ) -> Result<ExecOutcome> {
         if script.len() > MAX_SCRIPT_BYTES {
@@ -1349,8 +1869,12 @@ impl Sandbox {
             }));
             Some(tripped)
         } else {
+            engine_state.debugger = self.audit_table.noop_debugger(watchdog_guard.idx);
             None
         };
+
+        let audit_token = Arc::as_ptr(&engine_state.debugger) as usize;
+        let audit_slot_guard = self.audit_table.activate(watchdog_guard.idx, audit_token);
 
         let alloc_scope = if debug_tripped.is_none() {
             Some(AllocGuardScope::enter(interrupt))
@@ -1358,8 +1882,15 @@ impl Sandbox {
             None
         };
 
+        let nu_inputs = match inputs {
+            Some(val) => json_to_nu_owned(val, Span::unknown()),
+            None => self.empty_inputs.clone(),
+        };
+        let inputs_var_id = self.inputs_var_id;
+
         let eval_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut stack = Stack::new();
+            stack.add_var(inputs_var_id, nu_inputs);
             let pipeline = if debug_tripped.is_some() {
                 eval_block::<WithDebug>(
                     &engine_state,
@@ -1397,8 +1928,8 @@ impl Sandbox {
                 Err(err) => Err(EvalError::Shell(err)),
             }
         }));
+        let was_timed_out = watchdog_guard.timed_out.load(Ordering::Acquire);
         drop(alloc_scope);
-        drop(watchdog_guard);
 
         let result = match eval_res {
             Ok(out) => out,
@@ -1414,30 +1945,49 @@ impl Sandbox {
             }
         };
 
-        match result {
-            Ok((json, value, truncated)) => Ok(ExecOutcome {
-                value,
-                json,
-                truncated,
-                elapsed_ms: started.elapsed().as_millis(),
-            }),
+        let elapsed = started.elapsed();
+        let elapsed_ms = elapsed.as_millis();
+        let limit_ms = timeout.as_millis() as u64;
+
+        if was_timed_out && !matches!(result, Err(EvalError::MemoryLimit(_))) {
+            drop(audit_slot_guard);
+            drop(watchdog_guard);
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+            return Err(timeout_error_payload(limit_ms, elapsed_ms as u64));
+        }
+
+        let outcome = match result {
+            Ok((json, value, truncated)) => {
+                let audit = audit_slot_guard.snapshot(json.len(), elapsed_ms, truncated);
+                Ok(ExecOutcome {
+                    value,
+                    json,
+                    truncated,
+                    elapsed_ms,
+                    audit,
+                })
+            }
             Err(EvalError::MemoryLimit(msg)) => Err(error_payload("runtime_error", msg.to_string())),
             Err(EvalError::Panic(msg)) => Err(error_payload(
                 "runtime_error",
                 format!("sandbox: recovered from internal panic: {msg}"),
             )),
-            Err(EvalError::Shell(ShellError::Interrupted { .. })) => {
+            Err(EvalError::Shell(ref err))
+                if matches!(err, ShellError::Interrupted { .. })
+                    || (elapsed >= timeout && is_interrupted_shell_error(err)) =>
+            {
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
-                Err(error_payload(
-                    "timeout",
-                    format!("timeout: script exceeded {}ms", timeout.as_millis()),
-                ))
+                Err(timeout_error_payload(limit_ms, elapsed_ms as u64))
             }
             Err(EvalError::Shell(err)) => Err(shell_error_payload(&err, script)),
             Err(EvalError::Serialize(msg)) => {
                 Err(error_payload("runtime_error", format!("serialize: {msg}")))
             }
-        }
+        };
+
+        drop(audit_slot_guard);
+        drop(watchdog_guard);
+        outcome
     }
 }
 
@@ -1449,6 +1999,60 @@ fn error_payload(kind: &str, message: String) -> anyhow::Error {
             "message": message,
         })
     )
+}
+
+fn timeout_error_payload(limit_ms: u64, elapsed_ms: u64) -> anyhow::Error {
+    anyhow!(
+        "{}",
+        serde_json::json!({
+            "kind": "timeout",
+            "limit_ms": limit_ms,
+            "elapsed_ms": elapsed_ms,
+            "message": format!("timeout: script exceeded {limit_ms}ms"),
+            "hint": "Use par-each for independent API calls, filter/limit payloads earlier, or raise --timeout-secs / NUCAGE_TIMEOUT_SECS.",
+        })
+    )
+}
+
+fn is_interrupted_shell_error(err: &ShellError) -> bool {
+    if matches!(err, ShellError::Interrupted { .. }) {
+        return true;
+    }
+    diagnostic_contains_interrupted(err)
+}
+
+fn diagnostic_contains_interrupted(diag: &dyn miette::Diagnostic) -> bool {
+    if diag
+        .code()
+        .map(|c| c.to_string())
+        .as_deref()
+        == Some("nu::shell::interrupted")
+    {
+        return true;
+    }
+    if diag.to_string().contains("Operation interrupted") {
+        return true;
+    }
+    if let Some(related) = diag.related() {
+        for child in related {
+            if diagnostic_contains_interrupted(child) {
+                return true;
+            }
+        }
+    }
+    if let Some(src) = diag.diagnostic_source() {
+        if diagnostic_contains_interrupted(src) {
+            return true;
+        }
+    }
+    let mut cur = diag.source();
+    while let Some(src) = cur {
+        if src.to_string().contains("Operation interrupted") {
+            return true;
+        }
+        cur = src.source();
+    }
+    false
 }
 
 fn diagnostic_to_json(diag: &dyn miette::Diagnostic, script: &str) -> JsonValue {
@@ -1530,6 +2134,82 @@ fn parse_error_payload(errors: &[ParseError], script: &str) -> anyhow::Error {
 
 const DOLLAR_IN_WHERE_HELP: &str =
     "Do not use $in inside where. Use bare column names (where status == \"open\") or a closure (where {|r| $r.status == \"open\"}).";
+const EMPTY_MATH_HELP: &str =
+    "Empty list passed to math command. Guard with: if ($rows | is-empty) { 0 } else { $rows | math sum } (or $rows | append 0 | math sum).";
+const MISSING_COLUMN_HELP: &str =
+    "Field may be missing or null on some rows. Use optional access ($row.field? | default 0) or inspect keys with '| first | columns'.";
+
+fn try_parse_structured_error_json(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed: JsonValue = serde_json::from_str(trimmed).ok()?;
+    let kind = parsed.get("kind").and_then(JsonValue::as_str)?;
+    if matches!(kind, "rate_limited" | "sandbox_error") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_structured_error_from_shell(error: &ShellError) -> Option<String> {
+    match error {
+        ShellError::GenericError { msg, inner, .. } => {
+            if let Some(json) = try_parse_structured_error_json(msg) {
+                return Some(json);
+            }
+            for child in inner {
+                if let Some(json) = extract_structured_error_from_shell(child) {
+                    return Some(json);
+                }
+            }
+            None
+        }
+        ShellError::LabeledError(labeled) => {
+            if let Some(json) = try_parse_structured_error_json(&labeled.msg) {
+                return Some(json);
+            }
+            for label in labeled.labels.iter() {
+                if let Some(json) = try_parse_structured_error_json(&label.text) {
+                    return Some(json);
+                }
+            }
+            for child in labeled.inner.iter() {
+                if let Some(json) = extract_structured_error_from_shell(child) {
+                    return Some(json);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_structured_error_from_diag(diag: &JsonValue) -> Option<String> {
+    if let Some(msg) = diag.get("message").and_then(JsonValue::as_str) {
+        if let Some(json) = try_parse_structured_error_json(msg) {
+            return Some(json);
+        }
+    }
+    if let Some(labels) = diag.get("labels").and_then(JsonValue::as_array) {
+        for label in labels {
+            if let Some(text) = label.get("label").and_then(JsonValue::as_str) {
+                if let Some(json) = try_parse_structured_error_json(text) {
+                    return Some(json);
+                }
+            }
+        }
+    }
+    if let Some(related) = diag.get("related").and_then(JsonValue::as_array) {
+        for child in related {
+            if let Some(json) = extract_structured_error_from_diag(child) {
+                return Some(json);
+            }
+        }
+    }
+    None
+}
 
 fn has_missing_dollar_in(diag: &JsonValue) -> bool {
     let is_var_not_found =
@@ -1554,13 +2234,135 @@ fn has_missing_dollar_in(diag: &JsonValue) -> bool {
         .is_some_and(|rel| rel.iter().any(has_missing_dollar_in))
 }
 
+fn contains_math_agg_name(text: &str) -> bool {
+    text.contains("math sum")
+        || text.contains("math avg")
+        || text.contains("math min")
+        || text.contains("math max")
+        || text.contains("math median")
+}
+
+fn label_near_math_agg(label: &JsonValue, script: &str) -> bool {
+    if let Some(snippet) = label.get("snippet").and_then(JsonValue::as_str) {
+        if contains_math_agg_name(snippet) || snippet.trim() == "math" {
+            return true;
+        }
+    }
+    if let Some(offset) = label.get("offset").and_then(JsonValue::as_u64) {
+        let off = (offset as usize).min(script.len());
+        let mut start = off;
+        while start > 0 && !script.is_char_boundary(start) {
+            start -= 1;
+        }
+        // Look at the enclosing line/statement window around the label.
+        let line_start = script[..start]
+            .rfind(['\n', ';'])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = script[start..]
+            .find(['\n', ';'])
+            .map(|i| start + i)
+            .unwrap_or(script.len());
+        if contains_math_agg_name(&script[line_start..line_end]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_empty_math_error(diag: &JsonValue, script: &str) -> bool {
+    let code = diag.get("code").and_then(JsonValue::as_str).unwrap_or("");
+    let message_lower = diag
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let labels = diag.get("labels").and_then(JsonValue::as_array);
+
+    let is_empty_like_code = matches!(
+        code,
+        "nu::shell::empty_input"
+            | "nu::shell::incompatible_parameters_single"
+            | "nu::shell::only_supports_this_input_type"
+            | "nu::shell::cant_convert"
+            | "nu::shell::type_mismatch"
+            | "nu::shell::pipeline_mismatch"
+            | "nu::shell::unsupported_input"
+    );
+
+    let mentions_empty_or_nothing = message_lower.contains("empty")
+        || message_lower.contains("nothing")
+        || message_lower.contains("list<any>")
+        || labels.is_some_and(|ls| {
+            ls.iter().any(|l| {
+                l.get("label")
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.to_ascii_lowercase())
+                    .is_some_and(|s| {
+                        s.contains("empty") || s.contains("nothing") || s.contains("list<any>")
+                    })
+            })
+        });
+
+    let mentions_math = contains_math_agg_name(&message_lower)
+        || labels.is_some_and(|ls| ls.iter().any(|l| label_near_math_agg(l, script)));
+
+    if mentions_math && (is_empty_like_code || mentions_empty_or_nothing) {
+        return true;
+    }
+
+    diag.get("related")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|rel| rel.iter().any(|child| has_empty_math_error(child, script)))
+}
+
+fn has_missing_column_error(diag: &JsonValue) -> bool {
+    if matches!(
+        diag.get("code").and_then(JsonValue::as_str),
+        Some(
+            "nu::shell::column_not_found"
+                | "nu::shell::cant_find_column"
+                | "nu::shell::incompatible_path_access"
+        )
+    ) {
+        return true;
+    }
+    diag.get("related")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|rel| rel.iter().any(has_missing_column_error))
+}
+
 fn shell_error_payload(error: &ShellError, script: &str) -> anyhow::Error {
+    if let Some(structured) = extract_structured_error_from_shell(error) {
+        return anyhow!("{structured}");
+    }
     let diag = diagnostic_to_json(error, script);
+    if let Some(structured) = extract_structured_error_from_diag(&diag) {
+        return anyhow!("{structured}");
+    }
+
     let add_dollar_in_help = has_missing_dollar_in(&diag);
+    let is_empty_math = has_empty_math_error(&diag, script);
+    let is_missing_col = has_missing_column_error(&diag);
+
     let mut payload = match diag {
         JsonValue::Object(map) => map,
         _ => Map::new(),
     };
+    if is_empty_math {
+        payload.insert("help".into(), JsonValue::String(EMPTY_MATH_HELP.to_string()));
+    } else if is_missing_col {
+        let help_is_empty = payload
+            .get("help")
+            .and_then(JsonValue::as_str)
+            .is_none_or(str::is_empty);
+        if help_is_empty {
+            payload.insert(
+                "help".into(),
+                JsonValue::String(MISSING_COLUMN_HELP.to_string()),
+            );
+        }
+    }
     if add_dollar_in_help {
         let help = match payload.get("help").and_then(JsonValue::as_str) {
             Some(existing) if !existing.is_empty() => format!("{existing} {DOLLAR_IN_WHERE_HELP}"),
@@ -2392,5 +3194,206 @@ mod tests {
                 "{script} => {err}"
             );
         }
+    }
+
+    #[test]
+    fn nested_timeout_returns_structured_timeout_payload() {
+        let sb = sandbox();
+        for script in [
+            "mut x = 0; loop { $x = $x + 1 }",
+            "0..5000000 | each {|x| $x * 2 } | length",
+        ] {
+            let err = sb
+                .execute_with_timeout(script, Duration::from_millis(60))
+                .unwrap_err()
+                .to_string();
+            let payload: JsonValue = serde_json::from_str(&err).unwrap();
+            assert_eq!(payload["kind"], "timeout", "{script} => {err}");
+            assert_eq!(payload["limit_ms"], 60, "{script} => {err}");
+            assert!(payload["elapsed_ms"].as_u64().is_some(), "{err}");
+            assert!(
+                payload["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("timeout: script exceeded 60ms"),
+                "{err}"
+            );
+            assert!(
+                payload["hint"].as_str().unwrap().contains("par-each"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn inputs_binding_is_isolated_cached_and_readonly() {
+        let sb = sandbox();
+        let empty = sb.execute("$inputs").unwrap();
+        assert_eq!(empty.json, "{}");
+
+        let script = "$inputs.items | par-each --keep-order {|x| $x * $inputs.scale }";
+        let out1 = sb
+            .execute_with_options(
+                script,
+                ExecOptions {
+                    timeout: None,
+                    inputs: Some(serde_json::json!({ "items": [1, 2, 3], "scale": 10 })),
+                },
+            )
+            .unwrap();
+        assert_eq!(out1.json, "[10,20,30]");
+
+        // Same cached script with a different inputs payload must stay isolated.
+        let out2 = sb
+            .execute_with_options(
+                script,
+                ExecOptions {
+                    timeout: None,
+                    inputs: Some(serde_json::json!({ "items": [4, 5], "scale": 2 })),
+                },
+            )
+            .unwrap();
+        assert_eq!(out2.json, "[8,10]");
+        assert!(sb.stats().cache_hits >= 1);
+
+        // `$inputs` is immutable (read-only).
+        let err = sb.execute("$inputs = {a: 1}").unwrap_err().to_string();
+        let payload: JsonValue = serde_json::from_str(&err).unwrap();
+        assert_eq!(payload["kind"], "parse_error", "{err}");
+    }
+
+    #[test]
+    fn empty_math_and_missing_column_errors_have_helpful_hints() {
+        let sb = sandbox();
+        for script in [
+            "[] | math sum",
+            "[] | math avg",
+            "[] | math min",
+            "[] | math max",
+            "[] | math median",
+            "[{a: 1}] | where a > 99 | get a | math sum",
+        ] {
+            let err = sb.execute(script).unwrap_err().to_string();
+            let payload: JsonValue = serde_json::from_str(&err).unwrap();
+            assert_eq!(payload["kind"], "runtime_error", "{script} => {err}");
+            assert_eq!(
+                payload["help"].as_str(),
+                Some(EMPTY_MATH_HELP),
+                "{script} => {err}"
+            );
+        }
+
+        for script in [
+            "[{a: 1}, {a: 2}] | sort-by foo",
+            "[{a: 1}] | get missing_col",
+            "[{a: 1}] | each {|r| $r.missing_col}",
+        ] {
+            let err = sb.execute(script).unwrap_err().to_string();
+            let payload: JsonValue = serde_json::from_str(&err).unwrap();
+            assert_eq!(payload["kind"], "runtime_error", "{script} => {err}");
+            let help = payload["help"].as_str().unwrap_or("");
+            assert!(
+                help.contains("optional access") || help.contains("$row.field?"),
+                "{script} => {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_rate_limited_and_sandbox_errors_pass_through() {
+        let rl = serde_json::json!({
+            "kind": "rate_limited",
+            "upstream": "github",
+            "status": 403,
+            "reset_in_secs": 1200,
+            "remaining": 0,
+            "hint": "Set an auth token header"
+        })
+        .to_string();
+        let err = ShellError::GenericError {
+            error: "github get-repo failed".into(),
+            msg: rl.clone(),
+            span: Some(Span::new(0, 6)),
+            help: None,
+            inner: vec![],
+        };
+        let rendered = shell_error_payload(&err, "github get-repo").to_string();
+        let parsed: JsonValue = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["kind"], "rate_limited");
+        assert_eq!(parsed["upstream"], "github");
+        assert_eq!(parsed["status"], 403);
+
+        let sb_err = serde_json::json!({
+            "kind": "sandbox_error",
+            "message": "sandbox: host not allowlisted"
+        })
+        .to_string();
+        let nested = ShellError::GenericError {
+            error: "outer".into(),
+            msg: "wrapper".into(),
+            span: Some(Span::new(0, 4)),
+            help: None,
+            inner: vec![ShellError::GenericError {
+                error: "http get failed".into(),
+                msg: sb_err,
+                span: Some(Span::new(0, 4)),
+                help: None,
+                inner: vec![],
+            }],
+        };
+        let rendered2 = shell_error_payload(&nested, "http get").to_string();
+        let parsed2: JsonValue = serde_json::from_str(&rendered2).unwrap();
+        assert_eq!(parsed2["kind"], "sandbox_error");
+        assert_eq!(parsed2["message"], "sandbox: host not allowlisted");
+    }
+
+    #[test]
+    fn http_get_is_blocked_by_default() {
+        let err = sandbox()
+            .execute("http get \"http://127.0.0.1:1/test\"")
+            .unwrap_err()
+            .to_string();
+        let payload: JsonValue = serde_json::from_str(&err).unwrap();
+        assert_eq!(payload["kind"], "sandbox_error", "{err}");
+    }
+
+    #[test]
+    fn exec_outcome_includes_audit_fields() {
+        let out = sandbox().execute("[1 2 3] | math sum").unwrap();
+        assert_eq!(out.json, "6");
+        assert_eq!(out.audit.upstream_calls, 0);
+        assert!(out.audit.hosts.is_empty());
+        assert_eq!(out.audit.response_bytes, 0);
+        assert_eq!(out.audit.output_bytes, out.json.len());
+        assert!(!out.audit.truncated);
+    }
+
+    #[test]
+    fn io_par_each_defaults_and_caps_threads_safely() {
+        let out = sandbox()
+            .execute("[1 2 3 4 5 6] | par-each --keep-order {|x| $x * 3 }")
+            .unwrap();
+        assert_eq!(out.json, "[3,6,9,12,15,18]");
+
+        let out_high = sandbox()
+            .execute("[1 2 3 4] | par-each --threads 9999 --keep-order {|x| $x + 1 }")
+            .unwrap();
+        assert_eq!(out_high.json, "[2,3,4,5]");
+
+        let out_low = sandbox()
+            .execute("[1 2 3] | par-each -t 0 -k {|x| $x * 10 }")
+            .unwrap();
+        assert_eq!(out_low.json, "[10,20,30]");
+
+        let out_neg = sandbox()
+            .execute("[1 2 3] | par-each -t (-5) -k {|x| $x + 5 }")
+            .unwrap();
+        assert_eq!(out_neg.json, "[6,7,8]");
+
+        // AllocDebugger still stops allocation bombs inside par-each.
+        let bomb = sandbox().execute(
+            r#"[1 2] | par-each {|_| mut s = "aaaaaaaaaa"; for _ in 1..25 { $s = $s + $s }; $s | str length }"#,
+        );
+        assert!(bomb.is_err(), "par-each alloc bomb should be blocked");
     }
 }
