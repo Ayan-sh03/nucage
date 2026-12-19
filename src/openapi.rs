@@ -2,24 +2,27 @@ use crate::data::{ToolDef, ToolParam};
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE,
-    LOCATION,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING,
+    CONTENT_TYPE, LINK, LOCATION,
 };
 use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 pub const DEFAULT_MAX_RETRIES: usize = 1;
+const DEFAULT_MAX_PAGES: usize = 5;
+const MAX_PAGINATION_PAGES: usize = 20;
 const MAX_AUTO_RETRY_WAIT_SECS: u64 = 3;
 const MAX_REF_DEPTH: usize = 16;
 const MAX_REDIRECTS: usize = 3;
@@ -28,9 +31,15 @@ const MAX_RETURN_FIELDS: usize = 12;
 const MAX_FLAT_BODY_PROPS: usize = 6;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_CACHE_MAX_ENTRIES: usize = 256;
-const OPENAPI_CACHE_VERSION: u32 = 2;
-const OPENAPI_CACHE_MAGIC: &[u8; 8] = b"NCOC0002";
+const HTTP_CACHE_MAX_ENTRIES: usize = 256;
+const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HTTP_DISK_CACHE_MAGIC: &[u8; 8] = b"NCHC0001";
+const OPENAPI_CACHE_VERSION: u32 = 3;
+const OPENAPI_CACHE_MAGIC: &[u8; 8] = b"NCOC0003";
 const HTTP_METHODS: [&str; 7] = ["get", "head", "post", "put", "patch", "delete", "options"];
+const PAGINATION_ARRAY_KEYS: [&str; 8] = [
+    "items", "results", "data", "hits", "entries", "records", "values", "nodes",
+];
 
 fn default_read_only() -> bool {
     true
@@ -74,6 +83,9 @@ pub struct OpenApiConfig {
     /// Maximum automatic retries on short rate limits for idempotent `GET`/`HEAD` (default `1`).
     #[serde(default)]
     pub max_retries: Option<usize>,
+    /// Optional HTTP `GET`/`HEAD` response cache TTL in seconds (`None` or `Some(0)` disables caching).
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u64>,
 }
 
 impl OpenApiConfig {
@@ -91,6 +103,7 @@ impl OpenApiConfig {
             timeout_ms: None,
             max_concurrency: None,
             max_retries: None,
+            cache_ttl_secs: None,
         }
     }
 }
@@ -124,6 +137,9 @@ pub struct RestConfig {
     /// Maximum automatic retries on short rate limits for idempotent `GET`/`HEAD` (default `1`).
     #[serde(default)]
     pub max_retries: Option<usize>,
+    /// Optional HTTP `GET`/`HEAD` response cache TTL in seconds (`None` or `Some(0)` disables caching).
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u64>,
     /// Compact endpoint map: `"search": "GET /search?query&tags&numericFilters&hitsPerPage:int"`.
     pub endpoints: BTreeMap<String, String>,
 }
@@ -255,11 +271,21 @@ fn is_valid_env_var(name: &str) -> bool {
 
 /// Raw HTTP response returned by `CompiledOpenApi::call_raw`, avoiding intermediate
 /// `serde_json::Value` DOM construction on the Nushell streaming hot path.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum OpenApiResponse {
     Empty,
     JsonBytes(Vec<u8>),
     Text(String),
+}
+
+impl OpenApiResponse {
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::JsonBytes(b) => b.len(),
+            Self::Text(s) => s.len(),
+        }
+    }
 }
 
 /// Audit metadata captured from an upstream HTTP call so callers can record
@@ -286,6 +312,8 @@ pub struct CompiledOpenApi {
     max_bytes: usize,
     semaphore: Arc<Semaphore>,
     max_retries: usize,
+    cache_ttl: Option<Duration>,
+    response_cache: Arc<HttpResponseCache>,
     tools: Vec<ToolDef>,
     ops: HashMap<String, CompiledOp>,
 }
@@ -312,6 +340,8 @@ struct CompiledOp {
     query_params: Vec<BoundParam>,
     header_params: Vec<CompiledHeaderParam>,
     body: Option<CompiledBody>,
+    has_paginate_flag: bool,
+    has_max_pages_flag: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +353,8 @@ struct CompiledRoute {
     query_params: Vec<BoundParam>,
     header_params: Vec<BoundParam>,
     body: Option<CompiledBody>,
+    has_paginate_flag: bool,
+    has_max_pages_flag: bool,
 }
 
 /// Disk-cached compiled OpenAPI spec. Intentionally NEVER stores headers or
@@ -382,6 +414,10 @@ fn effective_max_retries(override_val: Option<usize>) -> usize {
     override_val.unwrap_or(DEFAULT_MAX_RETRIES)
 }
 
+fn effective_cache_ttl(override_secs: Option<u64>) -> Option<Duration> {
+    override_secs.filter(|&s| s > 0).map(Duration::from_secs)
+}
+
 impl CompiledOpenApi {
     /// Synchronously compile a local OpenAPI file spec without requiring a Tokio runtime.
     pub fn compile_local(
@@ -393,6 +429,7 @@ impl CompiledOpenApi {
         let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
         let max_concurrency = effective_max_concurrency(config.max_concurrency);
         let max_retries = effective_max_retries(config.max_retries);
+        let cache_ttl = effective_cache_ttl(config.cache_ttl_secs);
 
         let server_cmd = sanitize_server_name(server_name);
         let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
@@ -439,6 +476,8 @@ impl CompiledOpenApi {
                             max_bytes,
                             semaphore: Arc::new(Semaphore::new(max_concurrency)),
                             max_retries,
+                            cache_ttl,
+                            response_cache: Arc::new(HttpResponseCache::new()),
                             tools: cached.tools,
                             ops,
                         });
@@ -476,6 +515,8 @@ impl CompiledOpenApi {
             max_bytes,
             semaphore: Arc::new(Semaphore::new(max_concurrency)),
             max_retries,
+            cache_ttl,
+            response_cache: Arc::new(HttpResponseCache::new()),
             tools,
             ops,
         })
@@ -493,6 +534,7 @@ impl CompiledOpenApi {
         let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
         let max_concurrency = effective_max_concurrency(config.max_concurrency);
         let max_retries = effective_max_retries(config.max_retries);
+        let cache_ttl = effective_cache_ttl(config.cache_ttl_secs);
 
         let base_url = config.base_url.trim().trim_end_matches('/').to_string();
         if base_url.is_empty() {
@@ -522,6 +564,8 @@ impl CompiledOpenApi {
             max_bytes,
             semaphore: Arc::new(Semaphore::new(max_concurrency)),
             max_retries,
+            cache_ttl,
+            response_cache: Arc::new(HttpResponseCache::new()),
             tools,
             ops,
         })
@@ -546,6 +590,7 @@ impl CompiledOpenApi {
         let call_timeout = effective_timeout(call_timeout, config.timeout_ms);
         let max_concurrency = effective_max_concurrency(config.max_concurrency);
         let max_retries = effective_max_retries(config.max_retries);
+        let cache_ttl = effective_cache_ttl(config.cache_ttl_secs);
 
         let server_cmd = sanitize_server_name(server_name);
         let (resolved_headers, secrets) = interpolate_env_headers(&config.headers);
@@ -593,6 +638,8 @@ impl CompiledOpenApi {
                             max_bytes,
                             semaphore: Arc::new(Semaphore::new(max_concurrency)),
                             max_retries,
+                            cache_ttl,
+                            response_cache: Arc::new(HttpResponseCache::new()),
                             tools: cached.tools,
                             ops,
                         });
@@ -635,6 +682,8 @@ impl CompiledOpenApi {
             max_bytes,
             semaphore: Arc::new(Semaphore::new(max_concurrency)),
             max_retries,
+            cache_ttl,
+            response_cache: Arc::new(HttpResponseCache::new()),
             tools,
             ops,
         })
@@ -666,17 +715,17 @@ impl CompiledOpenApi {
         op: &str,
         args: Map<String, Value>,
     ) -> Result<OpenApiResponse, String> {
-        let (res, _audit) = self.call_raw_audited(op, args).await;
+        let (res, _audit, _cache_hits) = self.call_raw_audited(op, args).await;
         res
     }
 
-    /// Internal variant that also returns audit metadata (host + response bytes)
+    /// Internal variant that also returns audit metadata (host + response bytes + cache hits)
     /// so `Upstreams` can record telemetry synchronously on the calling thread.
     pub(crate) async fn call_raw_audited(
         &self,
         op: &str,
         args: Map<String, Value>,
-    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
+    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>, usize) {
         let Some(compiled) = self.ops.get(op) else {
             return (
                 Err(format!(
@@ -684,6 +733,7 @@ impl CompiledOpenApi {
                     self.server_name
                 )),
                 None,
+                0,
             );
         };
 
@@ -693,36 +743,66 @@ impl CompiledOpenApi {
             .map_err(|e| redact_secrets(&e, &self.secrets))
         {
             Ok(u) => u,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(e), None, 0),
         };
         let extra_headers = match self
             .build_operation_headers(compiled, &args)
             .map_err(|e| redact_secrets(&e, &self.secrets))
         {
             Ok(h) => h,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(e), None, 0),
         };
         let body_bytes = match self
             .build_request_body(compiled, &args)
             .map_err(|e| redact_secrets(&e, &self.secrets))
         {
             Ok(b) => b,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(e), None, 0),
+        };
+
+        let paginate = compiled.method == Method::GET
+            && compiled.has_paginate_flag
+            && args
+                .get("paginate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let max_pages = if compiled.has_max_pages_flag {
+            args.get("max-pages")
+                .or_else(|| args.get("max_pages"))
+                .and_then(Value::as_u64)
+                .map(|v| (v as usize).clamp(1, MAX_PAGINATION_PAGES))
+                .unwrap_or(DEFAULT_MAX_PAGES)
+        } else {
+            DEFAULT_MAX_PAGES
         };
 
         let deadline = Instant::now() + self.call_timeout;
-        let exec_fut = self.execute_http_raw(
-            compiled.method.clone(),
-            url,
-            extra_headers,
-            body_bytes,
-            allow_private,
-            deadline,
-        );
+        let exec_res = if paginate {
+            tokio::time::timeout(
+                self.call_timeout,
+                self.execute_http_paginated(url, extra_headers, allow_private, deadline, max_pages),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                self.call_timeout,
+                self.execute_http_raw(
+                    compiled.method.clone(),
+                    url,
+                    extra_headers,
+                    body_bytes,
+                    allow_private,
+                    deadline,
+                ),
+            )
+            .await
+        };
 
-        match tokio::time::timeout(self.call_timeout, exec_fut).await {
-            Ok((Ok(resp), audit)) => (Ok(resp), audit),
-            Ok((Err(err), audit)) => (Err(redact_secrets(&err, &self.secrets)), audit),
+        match exec_res {
+            Ok((Ok(resp), audit, cache_hits)) => (Ok(resp), audit, cache_hits),
+            Ok((Err(err), audit, cache_hits)) => {
+                (Err(redact_secrets(&err, &self.secrets)), audit, cache_hits)
+            }
             Err(_) => (
                 Err(format!(
                     "OpenAPI `{}` operation `{op}` timed out after {}",
@@ -730,13 +810,14 @@ impl CompiledOpenApi {
                     format_duration(self.call_timeout)
                 )),
                 None,
+                0,
             ),
         }
     }
 
     /// Execute a compiled OpenAPI operation with owned JSON arguments.
     pub async fn call_owned(&self, op: &str, args: Map<String, Value>) -> Result<Value, String> {
-        let (res, _audit) = self.call_owned_audited(op, args).await;
+        let (res, _audit, _cache_hits) = self.call_owned_audited(op, args).await;
         res
     }
 
@@ -744,8 +825,8 @@ impl CompiledOpenApi {
         &self,
         op: &str,
         args: Map<String, Value>,
-    ) -> (Result<Value, String>, Option<UpstreamAuditMeta>) {
-        let (raw_res, audit) = self.call_raw_audited(op, args).await;
+    ) -> (Result<Value, String>, Option<UpstreamAuditMeta>, usize) {
+        let (raw_res, audit, cache_hits) = self.call_raw_audited(op, args).await;
         let val_res = match raw_res {
             Ok(OpenApiResponse::Empty) => Ok(Value::Null),
             Ok(OpenApiResponse::Text(text)) => Ok(Value::String(text)),
@@ -755,7 +836,7 @@ impl CompiledOpenApi {
             },
             Err(e) => Err(e),
         };
-        (val_res, audit)
+        (val_res, audit, cache_hits)
     }
 
     fn build_request_url(
@@ -949,12 +1030,269 @@ impl CompiledOpenApi {
         orig_body: Option<Vec<u8>>,
         allow_private: bool,
         deadline: Instant,
-    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
+    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>, usize) {
+        let (res, audit, from_cache) = self
+            .execute_http_page(
+                orig_method,
+                orig_url,
+                &extra_headers,
+                orig_body,
+                allow_private,
+                deadline,
+                self.max_bytes,
+            )
+            .await;
+        (res.map(|c| c.response), audit, usize::from(from_cache))
+    }
+
+    async fn execute_http_paginated(
+        &self,
+        orig_url: Url,
+        extra_headers: Vec<(HeaderName, HeaderValue)>,
+        allow_private: bool,
+        deadline: Instant,
+        max_pages: usize,
+    ) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>, usize) {
+        let max_pages = max_pages.clamp(1, MAX_PAGINATION_PAGES);
+        let initial_origin = url_origin_key(&orig_url);
+        let mut seen_urls: HashSet<String> = HashSet::new();
+        seen_urls.insert(orig_url.as_str().to_string());
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        seed_initial_cursor(&orig_url, &mut seen_cursors);
+
+        let mut total_live_bytes = 0usize;
+        let mut live_host: Option<String> = None;
+        let mut live_calls = 0usize;
+        let mut cache_hits = 0usize;
+
+        let (page1_res, page1_audit, page1_cached) = self
+            .execute_http_page(
+                Method::GET,
+                orig_url.clone(),
+                &extra_headers,
+                None,
+                allow_private,
+                deadline,
+                self.max_bytes,
+            )
+            .await;
+        if page1_cached {
+            cache_hits += 1;
+        }
+        if let Some(meta) = page1_audit {
+            live_calls += 1;
+            total_live_bytes = total_live_bytes.saturating_add(meta.response_bytes);
+            if live_host.is_none() {
+                live_host = meta.host;
+            }
+        }
+        let make_audit = |calls: usize, host: Option<String>, bytes: usize| {
+            if calls > 0 {
+                Some(UpstreamAuditMeta {
+                    host,
+                    response_bytes: bytes,
+                })
+            } else {
+                None
+            }
+        };
+
+        let page1 = match page1_res {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    Err(e),
+                    make_audit(live_calls, live_host, total_live_bytes),
+                    cache_hits,
+                )
+            }
+        };
+
+        let mut accumulated_bytes = page1.response.payload_len();
+        let (mut mode, mut current_json, early_done) = match init_pagination_page1(page1.response) {
+            PaginationInit::Passthrough(resp) => {
+                return (
+                    Ok(resp),
+                    make_audit(live_calls, live_host, total_live_bytes),
+                    cache_hits,
+                );
+            }
+            PaginationInit::Active {
+                mode,
+                current_json,
+                early_done,
+            } => (mode, current_json, early_done),
+        };
+
+        let mut pages_fetched = 1usize;
+        let mut current_url = orig_url;
+        let mut current_link = page1.link_header;
+
+        if !early_done {
+            while pages_fetched < max_pages {
+                let next_url = match extract_next_page_url(
+                    &current_url,
+                    current_link.as_deref(),
+                    &current_json,
+                    &mut seen_cursors,
+                ) {
+                    Ok(Some(u)) => u,
+                    Ok(None) => break,
+                    Err(e) => {
+                        return (
+                            Err(e),
+                            make_audit(live_calls, live_host, total_live_bytes),
+                            cache_hits,
+                        )
+                    }
+                };
+
+                if !seen_urls.insert(next_url.as_str().to_string()) {
+                    break;
+                }
+
+                if let Err(e) =
+                    validate_pagination_next_url(&next_url, &initial_origin, None, allow_private)
+                        .await
+                {
+                    return (
+                        Err(e),
+                        make_audit(live_calls, live_host, total_live_bytes),
+                        cache_hits,
+                    );
+                }
+
+                let remaining_bytes = self.max_bytes.saturating_sub(accumulated_bytes);
+                if remaining_bytes == 0 {
+                    return (
+                        Err(format!(
+                            "HTTP paginated response exceeded max size ({} bytes)",
+                            self.max_bytes
+                        )),
+                        make_audit(live_calls, live_host, total_live_bytes),
+                        cache_hits,
+                    );
+                }
+
+                let (next_res, next_audit, next_cached) = self
+                    .execute_http_page(
+                        Method::GET,
+                        next_url.clone(),
+                        &extra_headers,
+                        None,
+                        allow_private,
+                        deadline,
+                        remaining_bytes,
+                    )
+                    .await;
+                if next_cached {
+                    cache_hits += 1;
+                }
+                if let Some(meta) = next_audit {
+                    live_calls += 1;
+                    total_live_bytes = total_live_bytes.saturating_add(meta.response_bytes);
+                    if live_host.is_none() {
+                        live_host = meta.host;
+                    }
+                }
+
+                let next_page = match next_res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return (
+                            Err(e),
+                            make_audit(live_calls, live_host, total_live_bytes),
+                            cache_hits,
+                        )
+                    }
+                };
+
+                accumulated_bytes = accumulated_bytes.saturating_add(next_page.response.payload_len());
+                if accumulated_bytes > self.max_bytes {
+                    return (
+                        Err(format!(
+                            "HTTP paginated response exceeded max size ({} bytes)",
+                            self.max_bytes
+                        )),
+                        make_audit(live_calls, live_host, total_live_bytes),
+                        cache_hits,
+                    );
+                }
+
+                let Some((keep_going, next_json)) =
+                    merge_pagination_page(&mut mode, next_page.response, &mut pages_fetched)
+                else {
+                    break;
+                };
+                current_url = next_url;
+                current_link = next_page.link_header;
+                current_json = next_json;
+                if !keep_going {
+                    break;
+                }
+            }
+        }
+
+        let finalized = finalize_pagination(mode, pages_fetched, self.max_bytes);
+        (
+            finalized,
+            make_audit(live_calls, live_host, total_live_bytes),
+            cache_hits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_http_page(
+        &self,
+        orig_method: Method,
+        orig_url: Url,
+        extra_headers: &[(HeaderName, HeaderValue)],
+        orig_body: Option<Vec<u8>>,
+        allow_private: bool,
+        deadline: Instant,
+        page_max_bytes: usize,
+    ) -> (Result<CachedHttpResponse, String>, Option<UpstreamAuditMeta>, bool) {
         let client = match self.http_client() {
             Ok(c) => c,
-            Err(e) => return (Err(e), None),
+            Err(e) => return (Err(e), None, false),
         };
         let idempotent = matches!(orig_method, Method::GET | Method::HEAD);
+        let (auth_hash, has_sensitive_headers) = if idempotent && self.cache_ttl.is_some() {
+            compute_headers_cache_fingerprint(&self.same_origin_headers, extra_headers)
+        } else {
+            (0, false)
+        };
+
+        if idempotent {
+            if let Some(ttl) = self.cache_ttl {
+                if let Err(e) = validate_url_ssrf_cached(
+                    &orig_url,
+                    allow_private,
+                    false,
+                    Some(&self.dns_cache),
+                )
+                .await
+                {
+                    return (Err(e), None, false);
+                }
+                let cache_key =
+                    HttpCacheKey::new(orig_method.as_str(), orig_url.as_str(), auth_hash);
+                let allow_disk_read = orig_method == Method::GET && !has_sensitive_headers;
+                if let Some(cached) = self.response_cache.get(&cache_key, ttl, allow_disk_read) {
+                    if cached.response.payload_len() > page_max_bytes {
+                        return (
+                            Err(format!(
+                                "HTTP response exceeded max size ({page_max_bytes} bytes)"
+                            )),
+                            None,
+                            false,
+                        );
+                    }
+                    return (Ok(cached), None, true);
+                }
+            }
+        }
+
         let mut retries_used = 0usize;
 
         'retry: loop {
@@ -966,7 +1304,13 @@ impl CompiledOpenApi {
 
             let permit = match self.semaphore.acquire().await {
                 Ok(p) => p,
-                Err(_) => return (Err("HTTP concurrency semaphore closed".to_string()), None),
+                Err(_) => {
+                    return (
+                        Err("HTTP concurrency semaphore closed".to_string()),
+                        None,
+                        false,
+                    );
+                }
             };
 
             loop {
@@ -974,7 +1318,7 @@ impl CompiledOpenApi {
                     validate_url_ssrf_cached(&url, allow_private, hops > 0, Some(&self.dns_cache))
                         .await
                 {
-                    return (Err(e), None);
+                    return (Err(e), None, false);
                 }
 
                 let same_origin = url_origin_key(&url) == initial_origin;
@@ -984,7 +1328,7 @@ impl CompiledOpenApi {
                     self.cross_origin_headers.clone()
                 };
                 if same_origin && !extra_headers.is_empty() {
-                    for (name, val) in &extra_headers {
+                    for (name, val) in extra_headers {
                         headers.insert(name.clone(), val.clone());
                     }
                 }
@@ -1008,6 +1352,7 @@ impl CompiledOpenApi {
                                 strip_url_query(&url)
                             )),
                             None,
+                            false,
                         );
                     }
                 };
@@ -1026,6 +1371,7 @@ impl CompiledOpenApi {
                                 host: req_host,
                                 response_bytes: 0,
                             }),
+                            false,
                         );
                     };
                     if hops >= MAX_REDIRECTS {
@@ -1038,6 +1384,7 @@ impl CompiledOpenApi {
                                 host: req_host,
                                 response_bytes: 0,
                             }),
+                            false,
                         );
                     }
                     let next_url = match url.join(loc) {
@@ -1049,12 +1396,13 @@ impl CompiledOpenApi {
                                     host: req_host,
                                     response_bytes: 0,
                                 }),
+                                false,
                             );
                         }
                     };
                     // Validate redirect target immediately (always bypasses DNS cache; blocks SSRF 302 -> private/metadata IP).
                     if let Err(e) = validate_url_ssrf_cached(&next_url, allow_private, true, None).await {
-                        return (Err(e), None);
+                        return (Err(e), None, false);
                     }
 
                     if status == StatusCode::SEE_OTHER
@@ -1098,6 +1446,7 @@ impl CompiledOpenApi {
                                 host: req_host,
                                 response_bytes: resp_bytes,
                             }),
+                            false,
                         );
                     }
 
@@ -1112,20 +1461,46 @@ impl CompiledOpenApi {
                             host: req_host,
                             response_bytes: resp_bytes,
                         }),
+                        false,
                     );
                 }
 
+                let cc = parse_cache_control(resp.headers());
+                let link_header = collect_link_header(resp.headers());
+
                 if status == StatusCode::NO_CONTENT || method == Method::HEAD {
+                    let cached_val = CachedHttpResponse {
+                        response: OpenApiResponse::Empty,
+                        link_header,
+                    };
+                    if idempotent && !cc.no_store {
+                        if let Some(ttl) = self.cache_ttl {
+                            let cache_key = HttpCacheKey::new(
+                                orig_method.as_str(),
+                                orig_url.as_str(),
+                                auth_hash,
+                            );
+                            let allow_disk_write =
+                                orig_method == Method::GET && !has_sensitive_headers && !cc.private;
+                            self.response_cache.put(
+                                cache_key,
+                                cached_val.clone(),
+                                ttl,
+                                allow_disk_write,
+                            );
+                        }
+                    }
                     return (
-                        Ok(OpenApiResponse::Empty),
+                        Ok(cached_val),
                         Some(UpstreamAuditMeta {
                             host: req_host,
                             response_bytes: 0,
                         }),
+                        false,
                     );
                 }
 
-                let raw = match read_response_bounded(&mut resp, self.max_bytes).await {
+                let raw = match read_response_bounded(&mut resp, page_max_bytes).await {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         return (
@@ -1134,15 +1509,34 @@ impl CompiledOpenApi {
                                 host: req_host,
                                 response_bytes: 0,
                             }),
+                            false,
                         );
                     }
                 };
                 let resp_bytes = raw.len();
+                let cached_val = CachedHttpResponse {
+                    response: classify_raw_response(raw),
+                    link_header,
+                };
+                if idempotent && !cc.no_store {
+                    if let Some(ttl) = self.cache_ttl {
+                        let cache_key =
+                            HttpCacheKey::new(orig_method.as_str(), orig_url.as_str(), auth_hash);
+                        let allow_disk_write =
+                            orig_method == Method::GET && !has_sensitive_headers && !cc.private;
+                        self.response_cache.put(
+                            cache_key,
+                            cached_val.clone(),
+                            ttl,
+                            allow_disk_write,
+                        );
+                    }
+                }
                 let audit = Some(UpstreamAuditMeta {
                     host: req_host,
                     response_bytes: resp_bytes,
                 });
-                return (Ok(classify_raw_response(raw)), audit);
+                return (Ok(cached_val), audit, false);
             }
         }
     }
@@ -1318,6 +1712,860 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Thread-safe bounded HTTP GET/HEAD response cache (memory LRU + public disk)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CachedHttpResponse {
+    response: OpenApiResponse,
+    link_header: Option<String>,
+}
+
+impl CachedHttpResponse {
+    fn approx_bytes(&self) -> usize {
+        self.response.payload_len() + self.link_header.as_ref().map_or(0, String::len)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HttpCacheKey {
+    method: String,
+    url: String,
+    auth_header_hash: u64,
+}
+
+impl HttpCacheKey {
+    fn new(method: &str, url: &str, auth_header_hash: u64) -> Self {
+        Self {
+            method: method.to_ascii_uppercase(),
+            url: url.to_string(),
+            auth_header_hash,
+        }
+    }
+
+    fn disk_filename_hex(&self) -> String {
+        let mut h = Hash128::new();
+        h.write_str("http-cache-v1");
+        h.write_str(&self.method);
+        h.write_str(&self.url);
+        h.write_u64_raw(self.auth_header_hash);
+        h.finish_hex()
+    }
+}
+
+struct MemCacheEntry {
+    value: CachedHttpResponse,
+    stored_at: Instant,
+    last_used: u64,
+    bytes: usize,
+}
+
+struct HttpResponseCacheInner {
+    entries: HashMap<HttpCacheKey, MemCacheEntry>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+struct HttpResponseCache {
+    inner: Mutex<HttpResponseCacheInner>,
+}
+
+impl HttpResponseCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HttpResponseCacheInner {
+                entries: HashMap::new(),
+                total_bytes: 0,
+                clock: 0,
+            }),
+        }
+    }
+
+    fn get(
+        &self,
+        key: &HttpCacheKey,
+        ttl: Duration,
+        allow_disk: bool,
+    ) -> Option<CachedHttpResponse> {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let is_fresh = guard
+                .entries
+                .get(key)
+                .map(|e| e.stored_at.elapsed() < ttl);
+            match is_fresh {
+                Some(true) => {
+                    guard.clock = guard.clock.wrapping_add(1);
+                    let now_tick = guard.clock;
+                    if let Some(entry) = guard.entries.get_mut(key) {
+                        entry.last_used = now_tick;
+                        return Some(entry.value.clone());
+                    }
+                }
+                Some(false) => {
+                    if let Some(removed) = guard.entries.remove(key) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if allow_disk {
+            if let Some((cached, age)) = try_read_http_disk_cache(key, ttl) {
+                let stored_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                self.insert_mem_at(key.clone(), cached.clone(), ttl, stored_at);
+                return Some(cached);
+            }
+        }
+
+        None
+    }
+
+    fn put(
+        &self,
+        key: HttpCacheKey,
+        value: CachedHttpResponse,
+        ttl: Duration,
+        allow_disk: bool,
+    ) {
+        if allow_disk {
+            write_http_disk_cache(&key, &value);
+        }
+        self.insert_mem_at(key, value, ttl, Instant::now());
+    }
+
+    fn insert_mem_at(
+        &self,
+        key: HttpCacheKey,
+        value: CachedHttpResponse,
+        ttl: Duration,
+        stored_at: Instant,
+    ) {
+        let entry_bytes = value.approx_bytes();
+        if entry_bytes > HTTP_CACHE_MAX_BYTES {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.bytes);
+        }
+
+        // First evict expired entries if we are near entry or byte capacity.
+        if guard.entries.len() >= HTTP_CACHE_MAX_ENTRIES
+            || guard.total_bytes.saturating_add(entry_bytes) > HTTP_CACHE_MAX_BYTES
+        {
+            let mut expired_bytes = 0usize;
+            guard.entries.retain(|_, e| {
+                if e.stored_at.elapsed() >= ttl {
+                    expired_bytes = expired_bytes.saturating_add(e.bytes);
+                    false
+                } else {
+                    true
+                }
+            });
+            guard.total_bytes = guard.total_bytes.saturating_sub(expired_bytes);
+        }
+
+        // Then evict least-recently-used entries until within both limits.
+        while (guard.entries.len() >= HTTP_CACHE_MAX_ENTRIES
+            || guard.total_bytes.saturating_add(entry_bytes) > HTTP_CACHE_MAX_BYTES)
+            && !guard.entries.is_empty()
+        {
+            let lru_key = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(evict) = lru_key else {
+                break;
+            };
+            if let Some(removed) = guard.entries.remove(&evict) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        guard.clock = guard.clock.wrapping_add(1);
+        let tick = guard.clock;
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+        guard.entries.insert(
+            key,
+            MemCacheEntry {
+                value,
+                stored_at,
+                last_used: tick,
+                bytes: entry_bytes,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CacheControlFlags {
+    no_store: bool,
+    private: bool,
+}
+
+fn parse_cache_control(headers: &HeaderMap) -> CacheControlFlags {
+    let mut flags = CacheControlFlags::default();
+    for val in headers.get_all(CACHE_CONTROL) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for part in s.split(',') {
+            let directive = part
+                .trim()
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if directive.eq_ignore_ascii_case("no-store") {
+                flags.no_store = true;
+            } else if directive.eq_ignore_ascii_case("private") {
+                flags.private = true;
+            }
+        }
+    }
+    flags
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x00000100000001B3);
+    }
+    hash
+}
+
+/// Deterministically hash sensitive and per-operation request headers with FNV-1a 64-bit
+/// so secrets never appear in cache keys, and report whether any sensitive header is present.
+fn compute_headers_cache_fingerprint(
+    same_origin_headers: &HeaderMap,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> (u64, bool) {
+    let mut sensitive = false;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for (name, val) in same_origin_headers.iter() {
+        let lname = name.as_str().to_ascii_lowercase();
+        if is_sensitive_header_name(&lname) {
+            sensitive = true;
+            entries.push((lname, val.as_bytes().to_vec()));
+        }
+    }
+    for (name, val) in extra_headers {
+        let lname = name.as_str().to_ascii_lowercase();
+        if is_sensitive_header_name(&lname) {
+            sensitive = true;
+        }
+        entries.push((lname, val.as_bytes().to_vec()));
+    }
+
+    if entries.is_empty() {
+        return (0, false);
+    }
+    entries.sort();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (k, v) in entries {
+        h = fnv1a_64_update(h, k.as_bytes());
+        h = fnv1a_64_update(h, &[0]);
+        h = fnv1a_64_update(h, &v);
+        h = fnv1a_64_update(h, &[0xff]);
+    }
+    (h, sensitive)
+}
+
+/// Return the default host-side disk cache directory used for public HTTP GET caching.
+pub fn default_http_cache_dir() -> PathBuf {
+    http_cache_dir()
+}
+
+pub(crate) fn http_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("nucage").join("http");
+        }
+    }
+    std::env::temp_dir().join("nucage-http-cache")
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn encode_http_disk_cache(url: &str, stored_ms: u64, val: &CachedHttpResponse) -> Option<Vec<u8>> {
+    let url_bytes = url.as_bytes();
+    let link_bytes = val.link_header.as_deref().unwrap_or("").as_bytes();
+    let (kind, body_bytes): (u8, &[u8]) = match &val.response {
+        OpenApiResponse::Empty => (0, &[]),
+        OpenApiResponse::JsonBytes(b) => (1, b.as_slice()),
+        OpenApiResponse::Text(s) => (2, s.as_bytes()),
+    };
+    let url_len = u32::try_from(url_bytes.len()).ok()?;
+    let link_len = u32::try_from(link_bytes.len()).ok()?;
+    let body_len = u32::try_from(body_bytes.len()).ok()?;
+
+    let mut buf = Vec::with_capacity(
+        HTTP_DISK_CACHE_MAGIC.len() + 8 + 1 + 12 + url_bytes.len() + link_bytes.len() + body_bytes.len(),
+    );
+    buf.extend_from_slice(HTTP_DISK_CACHE_MAGIC);
+    buf.extend_from_slice(&stored_ms.to_le_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(&url_len.to_le_bytes());
+    buf.extend_from_slice(url_bytes);
+    buf.extend_from_slice(&link_len.to_le_bytes());
+    buf.extend_from_slice(link_bytes);
+    buf.extend_from_slice(&body_len.to_le_bytes());
+    buf.extend_from_slice(body_bytes);
+    Some(buf)
+}
+
+fn decode_http_disk_cache(
+    bytes: &[u8],
+    expected_url: &str,
+) -> Option<(u64, CachedHttpResponse)> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+
+    if take(&mut pos, 8)? != HTTP_DISK_CACHE_MAGIC {
+        return None;
+    }
+    let stored_ms = u64::from_le_bytes(take(&mut pos, 8)?.try_into().ok()?);
+    let kind = take(&mut pos, 1)?[0];
+
+    let url_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+    let url_str = std::str::from_utf8(take(&mut pos, url_len)?).ok()?;
+    if url_str != expected_url {
+        return None;
+    }
+
+    let link_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+    let link_raw = take(&mut pos, link_len)?;
+    let link_header = if link_raw.is_empty() {
+        None
+    } else {
+        Some(std::str::from_utf8(link_raw).ok()?.to_string())
+    };
+
+    let body_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+    let body_raw = take(&mut pos, body_len)?;
+    if pos != bytes.len() {
+        return None;
+    }
+
+    let response = match kind {
+        0 => OpenApiResponse::Empty,
+        1 => OpenApiResponse::JsonBytes(body_raw.to_vec()),
+        2 => OpenApiResponse::Text(std::str::from_utf8(body_raw).ok()?.to_string()),
+        _ => return None,
+    };
+
+    Some((stored_ms, CachedHttpResponse { response, link_header }))
+}
+
+fn try_read_http_disk_cache(
+    key: &HttpCacheKey,
+    ttl: Duration,
+) -> Option<(CachedHttpResponse, Duration)> {
+    let path = http_cache_dir().join(format!("{}.cache", key.disk_filename_hex()));
+    let file = File::open(&path).ok()?;
+    let max_disk_bytes = (HTTP_CACHE_MAX_BYTES + 64 * 1024) as u64;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_disk_bytes {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(max_disk_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_disk_bytes {
+        return None;
+    }
+
+    let (stored_ms, cached) = decode_http_disk_cache(&bytes, &key.url)?;
+    let now_ms = unix_now_ms();
+    if stored_ms > now_ms.saturating_add(60_000) {
+        return None;
+    }
+    let age = Duration::from_millis(now_ms.saturating_sub(stored_ms));
+    if age >= ttl {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some((cached, age))
+}
+
+fn write_http_disk_cache(key: &HttpCacheKey, val: &CachedHttpResponse) {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if val.approx_bytes() > HTTP_CACHE_MAX_BYTES {
+        return;
+    }
+    let dir = http_cache_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let Some(bytes) = encode_http_disk_cache(&key.url, unix_now_ms(), val) else {
+        return;
+    };
+    let hex = key.disk_filename_hex();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let final_path = dir.join(format!("{hex}.cache"));
+    let tmp_path = dir.join(format!("{hex}.{}.{seq}.tmp", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let Ok(mut f) = opts.open(&tmp_path) else {
+        return;
+    };
+    if f.write_all(&bytes).is_err() || f.flush().is_err() {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    drop(f);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Auto-Pagination (RFC 8288 Link header + JSON next URL / cursor)
+// ---------------------------------------------------------------------------
+
+enum PaginationMode {
+    Array(Vec<Value>),
+    Object {
+        envelope: Map<String, Value>,
+        primary_key: &'static str,
+        items: Vec<Value>,
+    },
+}
+
+enum PaginationInit {
+    Passthrough(OpenApiResponse),
+    Active {
+        mode: PaginationMode,
+        current_json: Value,
+        early_done: bool,
+    },
+}
+
+fn init_pagination_page1(resp: OpenApiResponse) -> PaginationInit {
+    let OpenApiResponse::JsonBytes(ref raw) = resp else {
+        return PaginationInit::Passthrough(resp);
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(raw) else {
+        return PaginationInit::Passthrough(resp);
+    };
+    match parsed {
+        Value::Array(items) => {
+            let early_done = items.is_empty();
+            PaginationInit::Active {
+                mode: PaginationMode::Array(items),
+                current_json: Value::Null,
+                early_done,
+            }
+        }
+        Value::Object(mut obj) => {
+            let primary_key = PAGINATION_ARRAY_KEYS
+                .iter()
+                .copied()
+                .find(|&k| obj.get(k).is_some_and(Value::is_array));
+            let Some(primary_key) = primary_key else {
+                return PaginationInit::Passthrough(resp);
+            };
+            let items = match obj.get_mut(primary_key) {
+                Some(Value::Array(arr)) => std::mem::take(arr),
+                _ => Vec::new(),
+            };
+            let early_done = items.is_empty();
+            let current_json = Value::Object(obj.clone());
+            PaginationInit::Active {
+                mode: PaginationMode::Object {
+                    envelope: obj,
+                    primary_key,
+                    items,
+                },
+                current_json,
+                early_done,
+            }
+        }
+        _ => PaginationInit::Passthrough(resp),
+    }
+}
+
+/// Merge one subsequent page into `mode`. Returns `Some((keep_going, next_json))`
+/// or `None` if the page shape does not match and pagination should stop.
+fn merge_pagination_page(
+    mode: &mut PaginationMode,
+    resp: OpenApiResponse,
+    pages_fetched: &mut usize,
+) -> Option<(bool, Value)> {
+    let OpenApiResponse::JsonBytes(raw) = resp else {
+        return None;
+    };
+    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    match (mode, parsed) {
+        (PaginationMode::Array(acc), Value::Array(next_items)) => {
+            *pages_fetched += 1;
+            if next_items.is_empty() {
+                return Some((false, Value::Null));
+            }
+            acc.extend(next_items);
+            Some((true, Value::Null))
+        }
+        (
+            PaginationMode::Object {
+                primary_key,
+                items: acc,
+                ..
+            },
+            Value::Object(mut next_obj),
+        ) => {
+            *pages_fetched += 1;
+            let next_items = match next_obj.remove(*primary_key) {
+                Some(Value::Array(arr)) => arr,
+                _ => return None,
+            };
+            let empty = next_items.is_empty();
+            acc.extend(next_items);
+            Some((!empty, Value::Object(next_obj)))
+        }
+        _ => None,
+    }
+}
+
+fn finalize_pagination(
+    mode: PaginationMode,
+    pages_fetched: usize,
+    max_bytes: usize,
+) -> Result<OpenApiResponse, String> {
+    let merged = match mode {
+        PaginationMode::Array(items) => Value::Array(items),
+        PaginationMode::Object {
+            mut envelope,
+            primary_key,
+            items,
+        } => {
+            envelope.insert(primary_key.to_string(), Value::Array(items));
+            envelope.insert("_pages_fetched".to_string(), Value::from(pages_fetched));
+            Value::Object(envelope)
+        }
+    };
+    let bytes = serde_json::to_vec(&merged)
+        .map_err(|e| format!("serializing paginated JSON response: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "HTTP paginated response exceeded max size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(OpenApiResponse::JsonBytes(bytes))
+}
+
+fn collect_link_header(headers: &HeaderMap) -> Option<String> {
+    let mut combined = String::new();
+    for val in headers.get_all(LINK) {
+        if let Ok(s) = val.to_str() {
+            let t = s.trim();
+            if !t.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str(", ");
+                }
+                combined.push_str(t);
+            }
+        }
+    }
+    if combined.is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+/// Parse RFC 8288 `Link` header and return the URI reference for `rel="next"`.
+fn parse_link_next(link_header: &str) -> Option<String> {
+    let mut entries: Vec<&str> = Vec::new();
+    let bytes = link_header.as_bytes();
+    let mut start = 0usize;
+    let mut in_angles = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if in_angles {
+            if b == b'>' {
+                in_angles = false;
+            }
+            continue;
+        }
+        match b {
+            b'<' => in_angles = true,
+            b'"' => in_quotes = true,
+            b',' => {
+                entries.push(&link_header[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= link_header.len() {
+        entries.push(&link_header[start..]);
+    }
+
+    for entry in entries {
+        let trimmed = entry.trim();
+        let Some(after_open) = trimmed.strip_prefix('<') else {
+            continue;
+        };
+        let Some(close_idx) = after_open.find('>') else {
+            continue;
+        };
+        let uri = after_open[..close_idx].trim();
+        if uri.is_empty() {
+            continue;
+        }
+        let params_str = &after_open[close_idx + 1..];
+        let mut p_start = 0usize;
+        let mut p_quotes = false;
+        let mut p_esc = false;
+        let mut params: Vec<&str> = Vec::new();
+        for (i, &b) in params_str.as_bytes().iter().enumerate() {
+            if p_esc {
+                p_esc = false;
+                continue;
+            }
+            if p_quotes {
+                if b == b'\\' {
+                    p_esc = true;
+                } else if b == b'"' {
+                    p_quotes = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => p_quotes = true,
+                b';' => {
+                    params.push(&params_str[p_start..i]);
+                    p_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if p_start <= params_str.len() {
+            params.push(&params_str[p_start..]);
+        }
+
+        for param in params {
+            let p = param.trim();
+            if let Some((k, v)) = p.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("rel") {
+                    let v = v.trim();
+                    let unquoted = v
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(v);
+                    if unquoted
+                        .split_whitespace()
+                        .any(|tok| tok.eq_ignore_ascii_case("next"))
+                    {
+                        return Some(uri.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn seed_initial_cursor(url: &Url, seen_cursors: &mut HashSet<String>) {
+    for (k, v) in url.query_pairs() {
+        if k == "cursor" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                seen_cursors.insert(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn set_url_query_param(url: &Url, key: &str, value: &str) -> Url {
+    let existing: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k.as_ref() != key)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut next = url.clone();
+    {
+        let mut qp = next.query_pairs_mut();
+        qp.clear();
+        for (k, v) in existing {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair(key, value);
+    }
+    next
+}
+
+fn extract_next_page_url(
+    current_url: &Url,
+    link_header: Option<&str>,
+    page_json: &Value,
+    seen_cursors: &mut HashSet<String>,
+) -> Result<Option<Url>, String> {
+    if let Some(link) = link_header {
+        if let Some(uri_ref) = parse_link_next(link) {
+            let resolved = current_url
+                .join(&uri_ref)
+                .map_err(|e| format!("invalid pagination Link URL `{uri_ref}`: {e}"))?;
+            return Ok(Some(resolved));
+        }
+    }
+
+    let Some(obj) = page_json.as_object() else {
+        return Ok(None);
+    };
+
+    let url_candidate: Option<&str> = obj
+        .get("next")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("next_url").and_then(Value::as_str))
+        .or_else(|| obj.get("nextPage").and_then(Value::as_str))
+        .or_else(|| obj.get("next_page_url").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("links")
+                .and_then(Value::as_object)
+                .and_then(|links| {
+                    links.get("next").and_then(|v| {
+                        v.as_str().or_else(|| {
+                            v.as_object()
+                                .and_then(|o| o.get("href"))
+                                .and_then(Value::as_str)
+                        })
+                    })
+                })
+        })
+        .or_else(|| {
+            obj.get("pagination")
+                .and_then(Value::as_object)
+                .and_then(|pag| {
+                    pag.get("next")
+                        .and_then(Value::as_str)
+                        .or_else(|| pag.get("next_url").and_then(Value::as_str))
+                })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(next_str) = url_candidate {
+        let resolved = current_url
+            .join(next_str)
+            .map_err(|e| format!("invalid pagination next URL `{next_str}`: {e}"))?;
+        return Ok(Some(resolved));
+    }
+
+    let cursor_candidate: Option<&str> = obj
+        .get("meta")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.get("next_cursor")
+                .and_then(Value::as_str)
+                .or_else(|| m.get("nextCursor").and_then(Value::as_str))
+        })
+        .or_else(|| obj.get("next_cursor").and_then(Value::as_str))
+        .or_else(|| obj.get("nextCursor").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("pagination")
+                .and_then(Value::as_object)
+                .and_then(|p| {
+                    p.get("next_cursor")
+                        .and_then(Value::as_str)
+                        .or_else(|| p.get("nextCursor").and_then(Value::as_str))
+                })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(cursor) = cursor_candidate {
+        if !seen_cursors.insert(cursor.to_string()) {
+            return Ok(None);
+        }
+        return Ok(Some(set_url_query_param(current_url, "cursor", cursor)));
+    }
+
+    Ok(None)
+}
+
+async fn validate_pagination_next_url(
+    next_url: &Url,
+    initial_origin: &(String, String, u16),
+    allowed_hosts: Option<&[AllowedHostRule]>,
+    allow_private: bool,
+) -> Result<(), String> {
+    if !matches!(next_url.scheme(), "http" | "https") {
+        return Err(format!(
+            "SSRF blocked: pagination link uses unsupported scheme `{}`",
+            next_url.scheme()
+        ));
+    }
+    if url_origin_key(next_url) != *initial_origin {
+        return Err(format!(
+            "SSRF blocked: cross-origin pagination link `{}` does not match initial origin",
+            strip_url_query(next_url)
+        ));
+    }
+    if let Some(rules) = allowed_hosts {
+        if !host_is_allowed(rules, next_url) {
+            let h = next_url.host_str().unwrap_or("");
+            return Err(format!(
+                "sandbox: pagination host `{h}` is not in --allow-host allowlist"
+            ));
+        }
+    }
+    validate_url_ssrf_cached(next_url, allow_private, true, None).await
+}
+
+// ---------------------------------------------------------------------------
 // Opt-in host-allowlisted `http get` client (`HostHttpClient`)
 // ---------------------------------------------------------------------------
 
@@ -1406,7 +2654,8 @@ fn unbracket_host(raw_host: &str) -> &str {
 }
 
 /// Opt-in host-allowlisted `http get` client with SSRF protection, redirect validation,
-/// per-host concurrency semaphore, bounded streaming reads, rate-limit handling, and audit hooks.
+/// per-host concurrency semaphore, bounded streaming reads, rate-limit handling,
+/// response caching, auto-pagination, and audit hooks.
 pub struct HostHttpClient {
     allowed_hosts: Arc<Vec<AllowedHostRule>>,
     allow_private_net: bool,
@@ -1414,9 +2663,17 @@ pub struct HostHttpClient {
     max_bytes: usize,
     max_concurrency: usize,
     max_retries: usize,
+    cache_ttl: Option<Duration>,
     client: reqwest::Client,
     dns_cache: Arc<DnsCache>,
+    response_cache: Arc<HttpResponseCache>,
     host_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+#[derive(Default)]
+struct HostFetchStats {
+    audits: Vec<UpstreamAuditMeta>,
+    cache_hits: usize,
 }
 
 impl HostHttpClient {
@@ -1439,16 +2696,21 @@ impl HostHttpClient {
             max_bytes,
             max_concurrency: max_concurrency.max(1),
             max_retries: DEFAULT_MAX_RETRIES,
+            cache_ttl: None,
             client,
             dns_cache: Arc::new(RwLock::new(HashMap::new())),
+            response_cache: Arc::new(HttpResponseCache::new()),
             host_semaphores: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Perform a bounded, host-allowlisted HTTP GET and return raw response bytes/text.
-    /// Safe to invoke synchronously from Nushell commands on Rayon worker threads or
-    /// even from inside another Tokio runtime.
-    pub fn get_raw(&self, url_str: &str) -> Result<OpenApiResponse, String> {
+    /// Configure an optional HTTP GET response cache TTL (`None` or zero disables caching).
+    pub fn with_cache_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.cache_ttl = ttl.filter(|d| !d.is_zero());
+        self
+    }
+
+    fn validate_initial_url(&self, url_str: &str) -> Result<Url, String> {
         let parsed = Url::parse(url_str.trim())
             .map_err(|e| format!("sandbox: invalid http get URL `{url_str}`: {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -1465,7 +2727,34 @@ impl HostHttpClient {
                 "sandbox: host `{host}` is not in --allow-host allowlist"
             ));
         }
+        Ok(parsed)
+    }
 
+    /// Perform a bounded, host-allowlisted HTTP GET and return raw response bytes/text.
+    /// Safe to invoke synchronously from Nushell commands on Rayon worker threads or
+    /// even from inside another Tokio runtime.
+    pub fn get_raw(&self, url_str: &str) -> Result<OpenApiResponse, String> {
+        let parsed = self.validate_initial_url(url_str)?;
+        self.run_host_get(parsed, None)
+    }
+
+    /// Perform a bounded, host-allowlisted HTTP GET with generic Link/cursor auto-pagination
+    /// (`max_pages` clamped to `1..=20`, total bytes bounded by `max_bytes`).
+    pub fn get_raw_paginated(
+        &self,
+        url_str: &str,
+        max_pages: usize,
+    ) -> Result<OpenApiResponse, String> {
+        let parsed = self.validate_initial_url(url_str)?;
+        let clamped = max_pages.clamp(1, MAX_PAGINATION_PAGES);
+        self.run_host_get(parsed, Some(clamped))
+    }
+
+    fn run_host_get(
+        &self,
+        parsed: Url,
+        paginate_max_pages: Option<usize>,
+    ) -> Result<OpenApiResponse, String> {
         let runtime = shared_http_runtime()?;
         let allowed_hosts = Arc::clone(&self.allowed_hosts);
         let allow_private = effective_allow_private_net(self.allow_private_net);
@@ -1473,40 +2762,81 @@ impl HostHttpClient {
         let max_bytes = self.max_bytes;
         let max_concurrency = self.max_concurrency;
         let max_retries = self.max_retries;
+        let cache_ttl = self.cache_ttl;
         let client = self.client.clone();
         let dns_cache = Arc::clone(&self.dns_cache);
+        let response_cache = Arc::clone(&self.response_cache);
         let host_semaphores = Arc::clone(&self.host_semaphores);
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let handle = runtime.spawn(async move {
             let deadline = Instant::now() + timeout;
-            let fut = execute_host_http_get(
-                client,
-                parsed,
-                allowed_hosts,
-                allow_private,
-                max_bytes,
-                max_concurrency,
-                max_retries,
-                dns_cache,
-                host_semaphores,
-                deadline,
-            );
-            let outcome = match tokio::time::timeout(timeout, fut).await {
-                Ok(res) => res,
-                Err(_) => (
-                    Err(format!(
-                        "http get timed out after {}",
-                        format_duration(timeout)
-                    )),
-                    None,
-                ),
+            let outcome = if let Some(max_pages) = paginate_max_pages {
+                let fut = execute_host_http_get_paginated(
+                    client,
+                    parsed,
+                    allowed_hosts,
+                    allow_private,
+                    max_bytes,
+                    max_concurrency,
+                    max_retries,
+                    cache_ttl,
+                    dns_cache,
+                    response_cache,
+                    host_semaphores,
+                    deadline,
+                    max_pages,
+                );
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok(res) => res,
+                    Err(_) => (
+                        Err(format!(
+                            "http get timed out after {}",
+                            format_duration(timeout)
+                        )),
+                        HostFetchStats::default(),
+                    ),
+                }
+            } else {
+                let fut = execute_host_http_get_page(
+                    client,
+                    parsed,
+                    allowed_hosts,
+                    allow_private,
+                    max_bytes,
+                    max_concurrency,
+                    max_retries,
+                    cache_ttl,
+                    dns_cache,
+                    response_cache,
+                    host_semaphores,
+                    deadline,
+                );
+                match tokio::time::timeout(timeout, fut).await {
+                    Ok((res, audit, from_cache)) => {
+                        let mut stats = HostFetchStats::default();
+                        if from_cache {
+                            stats.cache_hits = 1;
+                        }
+                        if let Some(meta) = audit {
+                            stats.audits.push(meta);
+                        }
+                        (res.map(|c| c.response), stats)
+                    }
+                    Err(_) => (
+                        Err(format!(
+                            "http get timed out after {}",
+                            format_duration(timeout)
+                        )),
+                        HostFetchStats::default(),
+                    ),
+                }
             };
             let _ = tx.send(outcome);
         });
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
-        let (result, audit) = match rx.recv_timeout(outer_timeout) {
+        let (result, stats) = match rx.recv_timeout(outer_timeout) {
             Ok(pair) => pair,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 handle.abort();
@@ -1520,8 +2850,11 @@ impl HostHttpClient {
             }
         };
 
-        if let Some(meta) = audit {
+        for meta in stats.audits {
             crate::sandbox::record_upstream_audit(meta.host.as_deref(), meta.response_bytes);
+        }
+        for _ in 0..stats.cache_hits {
+            crate::sandbox::record_cache_hit();
         }
         result
     }
@@ -1545,7 +2878,7 @@ fn semaphore_for_host(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_host_http_get(
+async fn execute_host_http_get_paginated(
     client: reqwest::Client,
     orig_url: Url,
     allowed_hosts: Arc<Vec<AllowedHostRule>>,
@@ -1553,10 +2886,202 @@ async fn execute_host_http_get(
     max_bytes: usize,
     max_concurrency: usize,
     max_retries: usize,
+    cache_ttl: Option<Duration>,
     dns_cache: Arc<DnsCache>,
+    response_cache: Arc<HttpResponseCache>,
     host_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     deadline: Instant,
-) -> (Result<OpenApiResponse, String>, Option<UpstreamAuditMeta>) {
+    max_pages: usize,
+) -> (Result<OpenApiResponse, String>, HostFetchStats) {
+    let max_pages = max_pages.clamp(1, MAX_PAGINATION_PAGES);
+    let initial_origin = url_origin_key(&orig_url);
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    seen_urls.insert(orig_url.as_str().to_string());
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    seed_initial_cursor(&orig_url, &mut seen_cursors);
+
+    let mut stats = HostFetchStats::default();
+
+    let (page1_res, page1_audit, page1_cached) = execute_host_http_get_page(
+        client.clone(),
+        orig_url.clone(),
+        Arc::clone(&allowed_hosts),
+        allow_private,
+        max_bytes,
+        max_concurrency,
+        max_retries,
+        cache_ttl,
+        Arc::clone(&dns_cache),
+        Arc::clone(&response_cache),
+        Arc::clone(&host_semaphores),
+        deadline,
+    )
+    .await;
+    if page1_cached {
+        stats.cache_hits += 1;
+    }
+    if let Some(meta) = page1_audit {
+        stats.audits.push(meta);
+    }
+
+    let page1 = match page1_res {
+        Ok(p) => p,
+        Err(e) => return (Err(e), stats),
+    };
+
+    let mut accumulated_bytes = page1.response.payload_len();
+    let (mut mode, mut current_json, early_done) = match init_pagination_page1(page1.response) {
+        PaginationInit::Passthrough(resp) => return (Ok(resp), stats),
+        PaginationInit::Active {
+            mode,
+            current_json,
+            early_done,
+        } => (mode, current_json, early_done),
+    };
+
+    let mut pages_fetched = 1usize;
+    let mut current_url = orig_url;
+    let mut current_link = page1.link_header;
+
+    if !early_done {
+        while pages_fetched < max_pages {
+            let next_url = match extract_next_page_url(
+                &current_url,
+                current_link.as_deref(),
+                &current_json,
+                &mut seen_cursors,
+            ) {
+                Ok(Some(u)) => u,
+                Ok(None) => break,
+                Err(e) => return (Err(e), stats),
+            };
+
+            if !seen_urls.insert(next_url.as_str().to_string()) {
+                break;
+            }
+
+            if let Err(e) = validate_pagination_next_url(
+                &next_url,
+                &initial_origin,
+                Some(&allowed_hosts),
+                allow_private,
+            )
+            .await
+            {
+                let msg = if e.starts_with("sandbox: ") {
+                    e
+                } else {
+                    format!("sandbox: {e}")
+                };
+                return (Err(msg), stats);
+            }
+
+            let remaining_bytes = max_bytes.saturating_sub(accumulated_bytes);
+            if remaining_bytes == 0 {
+                return (
+                    Err(format!(
+                        "HTTP paginated response exceeded max size ({max_bytes} bytes)"
+                    )),
+                    stats,
+                );
+            }
+
+            let (next_res, next_audit, next_cached) = execute_host_http_get_page(
+                client.clone(),
+                next_url.clone(),
+                Arc::clone(&allowed_hosts),
+                allow_private,
+                remaining_bytes,
+                max_concurrency,
+                max_retries,
+                cache_ttl,
+                Arc::clone(&dns_cache),
+                Arc::clone(&response_cache),
+                Arc::clone(&host_semaphores),
+                deadline,
+            )
+            .await;
+            if next_cached {
+                stats.cache_hits += 1;
+            }
+            if let Some(meta) = next_audit {
+                stats.audits.push(meta);
+            }
+
+            let next_page = match next_res {
+                Ok(p) => p,
+                Err(e) => return (Err(e), stats),
+            };
+
+            accumulated_bytes = accumulated_bytes.saturating_add(next_page.response.payload_len());
+            if accumulated_bytes > max_bytes {
+                return (
+                    Err(format!(
+                        "HTTP paginated response exceeded max size ({max_bytes} bytes)"
+                    )),
+                    stats,
+                );
+            }
+
+            let Some((keep_going, next_json)) =
+                merge_pagination_page(&mut mode, next_page.response, &mut pages_fetched)
+            else {
+                break;
+            };
+            current_url = next_url;
+            current_link = next_page.link_header;
+            current_json = next_json;
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    (finalize_pagination(mode, pages_fetched, max_bytes), stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_host_http_get_page(
+    client: reqwest::Client,
+    orig_url: Url,
+    allowed_hosts: Arc<Vec<AllowedHostRule>>,
+    allow_private: bool,
+    max_bytes: usize,
+    max_concurrency: usize,
+    max_retries: usize,
+    cache_ttl: Option<Duration>,
+    dns_cache: Arc<DnsCache>,
+    response_cache: Arc<HttpResponseCache>,
+    host_semaphores: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    deadline: Instant,
+) -> (Result<CachedHttpResponse, String>, Option<UpstreamAuditMeta>, bool) {
+    if let Some(ttl) = cache_ttl {
+        if !host_is_allowed(&allowed_hosts, &orig_url) {
+            let h = orig_url.host_str().unwrap_or("");
+            return (
+                Err(format!(
+                    "sandbox: host `{h}` is not in --allow-host allowlist"
+                )),
+                None,
+                false,
+            );
+        }
+        if let Err(e) = validate_url_ssrf_cached(&orig_url, allow_private, false, Some(&dns_cache)).await {
+            return (Err(format!("sandbox: {e}")), None, false);
+        }
+        let cache_key = HttpCacheKey::new("GET", orig_url.as_str(), 0);
+        if let Some(cached) = response_cache.get(&cache_key, ttl, true) {
+            if cached.response.payload_len() > max_bytes {
+                return (
+                    Err(format!("HTTP response exceeded max size ({max_bytes} bytes)")),
+                    None,
+                    false,
+                );
+            }
+            return (Ok(cached), None, true);
+        }
+    }
+
     let mut retries_used = 0usize;
 
     'retry: loop {
@@ -1571,12 +3096,13 @@ async fn execute_host_http_get(
                         "sandbox: host `{h}` is not in --allow-host allowlist"
                     )),
                     None,
+                    false,
                 );
             }
             if let Err(e) =
                 validate_url_ssrf_cached(&url, allow_private, hops > 0, Some(&dns_cache)).await
             {
-                return (Err(format!("sandbox: {e}")), None);
+                return (Err(format!("sandbox: {e}")), None, false);
             }
 
             let req_host = url
@@ -1586,7 +3112,13 @@ async fn execute_host_http_get(
             let sem = semaphore_for_host(&host_semaphores, &req_host, max_concurrency);
             let permit = match sem.acquire().await {
                 Ok(p) => p,
-                Err(_) => return (Err("HTTP concurrency semaphore closed".to_string()), None),
+                Err(_) => {
+                    return (
+                        Err("HTTP concurrency semaphore closed".to_string()),
+                        None,
+                        false,
+                    );
+                }
             };
 
             let mut resp = match client
@@ -1604,6 +3136,7 @@ async fn execute_host_http_get(
                     return (
                         Err(format!("HTTP GET {} failed: {e}", strip_url_query(&url))),
                         None,
+                        false,
                     );
                 }
             };
@@ -1626,6 +3159,7 @@ async fn execute_host_http_get(
                             host: audit_host,
                             response_bytes: 0,
                         }),
+                        false,
                     );
                 };
                 if hops >= MAX_REDIRECTS {
@@ -1638,6 +3172,7 @@ async fn execute_host_http_get(
                             host: audit_host,
                             response_bytes: 0,
                         }),
+                        false,
                     );
                 }
                 let next_url = match url.join(loc) {
@@ -1649,6 +3184,7 @@ async fn execute_host_http_get(
                                 host: audit_host,
                                 response_bytes: 0,
                             }),
+                            false,
                         );
                     }
                 };
@@ -1659,11 +3195,12 @@ async fn execute_host_http_get(
                             "sandbox: redirect to host `{next_host}` is not in --allow-host allowlist"
                         )),
                         None,
+                        false,
                     );
                 }
                 if let Err(e) = validate_url_ssrf_cached(&next_url, allow_private, true, None).await
                 {
-                    return (Err(format!("sandbox: {e}")), None);
+                    return (Err(format!("sandbox: {e}")), None, false);
                 }
                 drop(permit);
                 url = next_url;
@@ -1699,6 +3236,7 @@ async fn execute_host_http_get(
                             host: audit_host,
                             response_bytes: resp_bytes,
                         }),
+                        false,
                     );
                 }
 
@@ -1712,16 +3250,31 @@ async fn execute_host_http_get(
                         host: audit_host,
                         response_bytes: resp_bytes,
                     }),
+                    false,
                 );
             }
 
+            let cc = parse_cache_control(resp.headers());
+            let link_header = collect_link_header(resp.headers());
+
             if status == StatusCode::NO_CONTENT {
+                let cached_val = CachedHttpResponse {
+                    response: OpenApiResponse::Empty,
+                    link_header,
+                };
+                if !cc.no_store {
+                    if let Some(ttl) = cache_ttl {
+                        let cache_key = HttpCacheKey::new("GET", orig_url.as_str(), 0);
+                        response_cache.put(cache_key, cached_val.clone(), ttl, !cc.private);
+                    }
+                }
                 return (
-                    Ok(OpenApiResponse::Empty),
+                    Ok(cached_val),
                     Some(UpstreamAuditMeta {
                         host: audit_host,
                         response_bytes: 0,
                     }),
+                    false,
                 );
             }
 
@@ -1734,16 +3287,28 @@ async fn execute_host_http_get(
                             host: audit_host,
                             response_bytes: 0,
                         }),
+                        false,
                     );
                 }
             };
             let resp_bytes = raw.len();
+            let cached_val = CachedHttpResponse {
+                response: classify_raw_response(raw),
+                link_header,
+            };
+            if !cc.no_store {
+                if let Some(ttl) = cache_ttl {
+                    let cache_key = HttpCacheKey::new("GET", orig_url.as_str(), 0);
+                    response_cache.put(cache_key, cached_val.clone(), ttl, !cc.private);
+                }
+            }
             return (
-                Ok(classify_raw_response(raw)),
+                Ok(cached_val),
                 Some(UpstreamAuditMeta {
                     host: audit_host,
                     response_bytes: resp_bytes,
                 }),
+                false,
             );
         }
     }
@@ -1788,6 +3353,8 @@ fn materialize_routes(routes: Vec<CompiledRoute>) -> Result<HashMap<String, Comp
                 query_params: route.query_params,
                 header_params,
                 body: route.body,
+                has_paginate_flag: route.has_paginate_flag,
+                has_max_pages_flag: route.has_max_pages_flag,
             },
         );
     }
@@ -2130,6 +3697,9 @@ fn encode_spec_cache_bin<'a>(
                 }
             }
         }
+        let route_flags =
+            u8::from(r.has_paginate_flag) | (u8::from(r.has_max_pages_flag) << 1);
+        body.push(route_flags);
     }
 
     let mut out = Vec::with_capacity(body.len() + strings.len() * 16 + schemas.len() * 48 + 32);
@@ -2297,6 +3867,10 @@ fn decode_spec_cache_bin(bytes: &[u8]) -> Option<CompiledSpecCache> {
             _ => return None,
         };
 
+        let route_flags = r.read_u8()?;
+        let has_paginate_flag = (route_flags & 1) != 0;
+        let has_max_pages_flag = (route_flags & 2) != 0;
+
         routes.push(CompiledRoute {
             op,
             method,
@@ -2305,6 +3879,8 @@ fn decode_spec_cache_bin(bytes: &[u8]) -> Option<CompiledSpecCache> {
             query_params,
             header_params,
             body,
+            has_paginate_flag,
+            has_max_pages_flag,
         });
     }
 
@@ -3575,6 +5151,8 @@ fn compile_operations(
             }
 
             let example = build_example(&command, &tool_params);
+            let (has_paginate_flag, has_max_pages_flag) =
+                append_pagination_tool_params(&method_upper, &mut used_flags, &mut tool_params);
             let aliases = build_aliases(
                 server_cmd,
                 &unique_kebab,
@@ -3602,11 +5180,51 @@ fn compile_operations(
                 query_params,
                 header_params,
                 body: compiled_body,
+                has_paginate_flag,
+                has_max_pages_flag,
             });
         }
     }
 
     Ok((tools, routes))
+}
+
+fn append_pagination_tool_params(
+    method_upper: &str,
+    used_flags: &mut HashSet<String>,
+    tool_params: &mut Vec<ToolParam>,
+) -> (bool, bool) {
+    if method_upper != "GET" {
+        return (false, false);
+    }
+    let has_paginate = if used_flags.insert("paginate".to_string()) {
+        tool_params.push(ToolParam {
+            name: "paginate".to_string(),
+            kind: "bool".to_string(),
+            required: false,
+            desc: "Follow Link/cursor pagination automatically (default: false).".to_string(),
+            arg_name: "paginate".to_string(),
+            raw_schema: Some(serde_json::json!({ "type": "boolean", "default": false })),
+        });
+        true
+    } else {
+        false
+    };
+    let has_max_pages = if used_flags.insert("max-pages".to_string()) {
+        tool_params.push(ToolParam {
+            name: "max-pages".to_string(),
+            kind: "int".to_string(),
+            required: false,
+            desc: "Maximum pages to fetch when --paginate is true (default: 5, max: 20)."
+                .to_string(),
+            arg_name: "max-pages".to_string(),
+            raw_schema: Some(serde_json::json!({ "type": "integer", "default": 5 })),
+        });
+        true
+    } else {
+        false
+    };
+    (has_paginate, has_max_pages)
 }
 
 fn build_allowed_methods(config: &OpenApiConfig) -> HashSet<String> {
@@ -3894,6 +5512,8 @@ fn compile_rest_endpoints(
         let path_parts = compile_path_parts(&parsed.path_template, &bound_path);
         let description = format!("{} {}", parsed.method, parsed.path_template);
         let example = build_example(&command, &tool_params);
+        let (has_paginate_flag, has_max_pages_flag) =
+            append_pagination_tool_params(&parsed.method, &mut used_flags, &mut tool_params);
         let aliases = build_aliases(
             server_cmd,
             &unique_kebab,
@@ -3921,6 +5541,8 @@ fn compile_rest_endpoints(
             query_params: bound_query,
             header_params: Vec::new(),
             body: compiled_body,
+            has_paginate_flag,
+            has_max_pages_flag,
         });
     }
 
@@ -5811,6 +7433,7 @@ components:
             timeout_ms: None,
             max_concurrency: None,
             max_retries: None,
+            cache_ttl_secs: None,
         };
         let compiled = CompiledOpenApi::compile(
             "shop",
@@ -5967,8 +7590,10 @@ components:
             .iter()
             .find(|t| t.command == "hn get-repo")
             .expect("hn get-repo");
-        assert_eq!(get_repo.params.len(), 2);
-        assert!(get_repo.params.iter().all(|p| p.required));
+        let required_params: Vec<_> = get_repo.params.iter().filter(|p| p.required).collect();
+        assert_eq!(required_params.len(), 2);
+        assert!(get_repo.params.iter().any(|p| p.name == "paginate" && p.kind == "bool" && !p.required));
+        assert!(get_repo.params.iter().any(|p| p.name == "max-pages" && p.kind == "int" && !p.required));
 
         // Verify URL construction maps camelCase query params and blocks dot-segment traversal
         let search_op = compiled.ops.get("hn_search").unwrap();
@@ -6137,5 +7762,570 @@ components:
         assert!(bomb_gz.len() < 512, "compressed bomb should be tiny");
         let err = decompress_gzip_bounded(&bomb_gz, 4096).unwrap_err();
         assert!(err.contains("exceeded max size (4096 bytes)"), "{err}");
+    }
+
+    async fn spawn_mock_http_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, &str, &[(String, String)]) -> (u16, Vec<(String, String)>, String)
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 65_536 {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let mut lines = req_text.split("\r\n");
+                    let first_line = lines.next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let mut req_headers = Vec::new();
+                    for line in lines {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            req_headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                        }
+                    }
+                    let (status, headers, body) = handler(method, target, &req_headers);
+                    let reason = match status {
+                        200 => "OK",
+                        204 => "No Content",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn http_cache_hit_ttl_expiry_no_store_and_auth_disk_isolation() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hits_public = Arc::new(AtomicUsize::new(0));
+        let hits_nostore = Arc::new(AtomicUsize::new(0));
+        let hits_private = Arc::new(AtomicUsize::new(0));
+        let hits_auth = Arc::new(AtomicUsize::new(0));
+
+        let hp = Arc::clone(&hits_public);
+        let hn = Arc::clone(&hits_nostore);
+        let hpr = Arc::clone(&hits_private);
+        let ha = Arc::clone(&hits_auth);
+
+        let (base_url, server_handle) = spawn_mock_http_server(move |_method, target, headers| {
+            match target {
+                "/public" => {
+                    let n = hp.fetch_add(1, Ordering::SeqCst) + 1;
+                    (200, vec![], format!(r#"{{"kind":"public","hit":{n}}}"#))
+                }
+                "/nostore" => {
+                    let n = hn.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        200,
+                        vec![("Cache-Control".to_string(), "no-store".to_string())],
+                        format!(r#"{{"kind":"nostore","hit":{n}}}"#),
+                    )
+                }
+                "/private" => {
+                    let n = hpr.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        200,
+                        vec![("Cache-Control".to_string(), "private, max-age=60".to_string())],
+                        format!(r#"{{"kind":"private","hit":{n}}}"#),
+                    )
+                }
+                "/auth" => {
+                    let n = ha.fetch_add(1, Ordering::SeqCst) + 1;
+                    let auth = headers
+                        .iter()
+                        .find(|(k, _)| k == "authorization")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    (
+                        200,
+                        vec![],
+                        format!(r#"{{"kind":"auth","hit":{n},"has_auth":{}}}"#, !auth.is_empty()),
+                    )
+                }
+                _ => (404, vec![], r#"{"error":"not found"}"#.to_string()),
+            }
+        })
+        .await;
+
+        // 1) HostHttpClient: public GET cached in memory AND on disk with 0600 perms, expires after TTL
+        let host_client = HostHttpClient::new(
+            vec!["127.0.0.1".to_string()],
+            true,
+            Duration::from_secs(5),
+            1024 * 1024,
+            4,
+        )
+        .unwrap()
+        .with_cache_ttl(Some(Duration::from_millis(150)));
+
+        let public_url = format!("{base_url}/public");
+        let pub_disk_key = HttpCacheKey::new("GET", &public_url, 0);
+        let pub_disk_path = http_cache_dir().join(format!("{}.cache", pub_disk_key.disk_filename_hex()));
+        let _ = fs::remove_file(&pub_disk_path);
+
+        let r1 = tokio::task::spawn_blocking({
+            let u = public_url.clone();
+            let c = HostHttpClient::new(
+                vec!["127.0.0.1".to_string()],
+                true,
+                Duration::from_secs(5),
+                1024 * 1024,
+                4,
+            )
+            .unwrap()
+            .with_cache_ttl(Some(Duration::from_millis(200)));
+            move || {
+                let first = c.get_raw(&u).unwrap();
+                let second = c.get_raw(&u).unwrap();
+                (first, second)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(hits_public.load(Ordering::SeqCst), 1, "second call must hit cache");
+        let OpenApiResponse::JsonBytes(b1) = r1.0 else { panic!("expected json") };
+        let OpenApiResponse::JsonBytes(b2) = r1.1 else { panic!("expected json") };
+        assert_eq!(b1, b2);
+
+        // Verify disk cache file exists with 0600 perms on Unix
+        assert!(pub_disk_path.exists(), "public unauthenticated GET should write disk cache");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&pub_disk_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "disk cache file must have 0600 permissions");
+        }
+
+        // Wait for TTL expiry and verify fresh fetch occurs
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let _ = tokio::task::spawn_blocking(move || host_client.get_raw(&public_url).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hits_public.load(Ordering::SeqCst), 2, "expired cache must re-fetch");
+        let _ = fs::remove_file(&pub_disk_path);
+
+        // 2) Cache-Control: no-store must NEVER cache (memory or disk)
+        let nostore_url = format!("{base_url}/nostore");
+        let nostore_disk = http_cache_dir().join(format!(
+            "{}.cache",
+            HttpCacheKey::new("GET", &nostore_url, 0).disk_filename_hex()
+        ));
+        let _ = fs::remove_file(&nostore_disk);
+        tokio::task::spawn_blocking({
+            let u = nostore_url.clone();
+            move || {
+                let c = HostHttpClient::new(
+                    vec!["127.0.0.1".to_string()],
+                    true,
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    4,
+                )
+                .unwrap()
+                .with_cache_ttl(Some(Duration::from_secs(60)));
+                let _ = c.get_raw(&u).unwrap();
+                let _ = c.get_raw(&u).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits_nostore.load(Ordering::SeqCst), 2, "no-store must bypass cache");
+        assert!(!nostore_disk.exists(), "no-store must never write disk cache");
+
+        // 3) Cache-Control: private caches in memory for same client, NEVER writes to disk
+        let private_url = format!("{base_url}/private");
+        let private_disk = http_cache_dir().join(format!(
+            "{}.cache",
+            HttpCacheKey::new("GET", &private_url, 0).disk_filename_hex()
+        ));
+        let _ = fs::remove_file(&private_disk);
+        tokio::task::spawn_blocking({
+            let u = private_url.clone();
+            move || {
+                let c = HostHttpClient::new(
+                    vec!["127.0.0.1".to_string()],
+                    true,
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    4,
+                )
+                .unwrap()
+                .with_cache_ttl(Some(Duration::from_secs(60)));
+                let _ = c.get_raw(&u).unwrap();
+                let _ = c.get_raw(&u).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hits_private.load(Ordering::SeqCst), 1, "private may cache in-memory");
+        assert!(!private_disk.exists(), "Cache-Control: private must never write disk cache");
+
+        // 4) CompiledOpenApi authenticated GET: caches in memory by auth hash, NEVER writes disk cache
+        let mut auth_headers = BTreeMap::new();
+        auth_headers.insert(
+            "Authorization".to_string(),
+            "Bearer secret-token-never-disk-999".to_string(),
+        );
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("get_auth".to_string(), "GET /auth".to_string());
+        let auth_cfg = RestConfig {
+            base_url: base_url.clone(),
+            headers: auth_headers,
+            read_only: true,
+            allow_methods: Vec::new(),
+            allow_private_net: true,
+            timeout_ms: Some(5000),
+            max_concurrency: None,
+            max_retries: None,
+            cache_ttl_secs: Some(60),
+            endpoints,
+        };
+        let compiled_auth = CompiledOpenApi::compile_rest(
+            "authtest",
+            &auth_cfg,
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let (auth_hash, is_sens) =
+            compute_headers_cache_fingerprint(&compiled_auth.same_origin_headers, &[]);
+        assert!(is_sens);
+        assert_ne!(auth_hash, 0);
+        let auth_url = format!("{base_url}/auth");
+        let auth_disk = http_cache_dir().join(format!(
+            "{}.cache",
+            HttpCacheKey::new("GET", &auth_url, auth_hash).disk_filename_hex()
+        ));
+        let _ = fs::remove_file(&auth_disk);
+
+        let _ = compiled_auth.call_owned("authtest_get_auth", Map::new()).await.unwrap();
+        let _ = compiled_auth.call_owned("authtest_get_auth", Map::new()).await.unwrap();
+        assert_eq!(hits_auth.load(Ordering::SeqCst), 1, "authenticated GET should hit in-memory cache");
+        assert!(!auth_disk.exists(), "authenticated GET must NEVER write to disk cache");
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pagination_link_header_array_and_compiled_openapi_flags() {
+        use std::sync::atomic::AtomicUsize;
+
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&req_count);
+        let (base_url, server_handle) = spawn_mock_http_server(move |_method, target, _headers| {
+            rc.fetch_add(1, Ordering::SeqCst);
+            match target {
+                "/items" | "/items?page=1" => (
+                    200,
+                    vec![("Link".to_string(), r#"</items?page=2>; rel="next", </items?page=3>; rel="last""#.to_string())],
+                    r#"[{"id":1},{"id":2}]"#.to_string(),
+                ),
+                "/items?page=2" => (
+                    200,
+                    vec![("Link".to_string(), r#"</items?page=1>; rel="prev", </items?page=3>; rel="next""#.to_string())],
+                    r#"[{"id":3},{"id":4}]"#.to_string(),
+                ),
+                "/items?page=3" => (
+                    200,
+                    vec![("Link".to_string(), r#"</items?page=2>; rel="prev""#.to_string())],
+                    r#"[{"id":5}]"#.to_string(),
+                ),
+                _ => (404, vec![], "[]".to_string()),
+            }
+        })
+        .await;
+
+        // 1) HostHttpClient::get_raw_paginated follows Link rel="next" and merges JSON arrays
+        let url = format!("{base_url}/items");
+        let resp = tokio::task::spawn_blocking({
+            let u = url.clone();
+            move || {
+                let c = HostHttpClient::new(
+                    vec!["127.0.0.1".to_string()],
+                    true,
+                    Duration::from_secs(5),
+                    1024 * 1024,
+                    4,
+                )
+                .unwrap();
+                c.get_raw_paginated(&u, 5).unwrap()
+            }
+        })
+        .await
+        .unwrap();
+
+        let OpenApiResponse::JsonBytes(raw) = resp else { panic!("expected json") };
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr[0]["id"], 1);
+        assert_eq!(arr[4]["id"], 5);
+        assert_eq!(req_count.load(Ordering::SeqCst), 3);
+
+        // 2) CompiledOpenApi --paginate + --max-pages 2 + per-page caching
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("list_items".to_string(), "GET /items".to_string());
+        let cfg = RestConfig {
+            base_url: base_url.clone(),
+            headers: BTreeMap::new(),
+            read_only: true,
+            allow_methods: Vec::new(),
+            allow_private_net: true,
+            timeout_ms: Some(5000),
+            max_concurrency: None,
+            max_retries: None,
+            cache_ttl_secs: Some(60),
+            endpoints,
+        };
+        let compiled = CompiledOpenApi::compile_rest(
+            "demo",
+            &cfg,
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let mut args = Map::new();
+        args.insert("paginate".to_string(), Value::Bool(true));
+        args.insert("max-pages".to_string(), Value::from(2));
+        let val1 = compiled.call_owned("demo_list_items", args.clone()).await.unwrap();
+        assert_eq!(val1.as_array().unwrap().len(), 4, "max-pages=2 should fetch 2 pages (4 items)");
+        let count_after_first = req_count.load(Ordering::SeqCst);
+        assert_eq!(count_after_first, 5); // 3 from HostHttpClient + 2 from CompiledOpenApi
+
+        // Second identical paginated call must serve both pages from HTTP cache (0 new requests!)
+        let val2 = compiled.call_owned("demo_list_items", args).await.unwrap();
+        assert_eq!(val1, val2);
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            count_after_first,
+            "cached paginated pages must not hit network again"
+        );
+
+        // Clean up disk cache files written for localhost test URLs
+        for p in ["/items", "/items?page=2"] {
+            let k = HttpCacheKey::new("GET", &format!("{base_url}{p}"), 0);
+            let _ = fs::remove_file(http_cache_dir().join(format!("{}.cache", k.disk_filename_hex())));
+        }
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pagination_json_cursor_merge_and_repeat_stop() {
+        let (base_url, server_handle) = spawn_mock_http_server(move |_method, target, _headers| {
+            if target == "/works?search=rust" || target == "/works?search=rust&cursor=*" {
+                (
+                    200,
+                    vec![],
+                    r#"{"meta":{"count":5,"next_cursor":"c2"},"results":[{"id":"w1"},{"id":"w2"}]}"#
+                        .to_string(),
+                )
+            } else if target == "/works?search=rust&cursor=c2" {
+                (
+                    200,
+                    vec![],
+                    r#"{"meta":{"count":5,"next_cursor":"c3"},"results":[{"id":"w3"},{"id":"w4"}]}"#
+                        .to_string(),
+                )
+            } else if target == "/works?search=rust&cursor=c3" {
+                // Intentionally repeats cursor "c3" to verify loop protection stops cleanly!
+                (
+                    200,
+                    vec![],
+                    r#"{"meta":{"count":5,"next_cursor":"c3"},"results":[{"id":"w5"}]}"#
+                        .to_string(),
+                )
+            } else {
+                (404, vec![], r#"{"results":[]}"#.to_string())
+            }
+        })
+        .await;
+
+        let url = format!("{base_url}/works?search=rust&cursor=*");
+        let resp = tokio::task::spawn_blocking(move || {
+            let c = HostHttpClient::new(
+                vec!["127.0.0.1".to_string()],
+                true,
+                Duration::from_secs(5),
+                1024 * 1024,
+                4,
+            )
+            .unwrap();
+            c.get_raw_paginated(&url, 10).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let OpenApiResponse::JsonBytes(raw) = resp else { panic!("expected json") };
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["_pages_fetched"], 3);
+        assert_eq!(parsed["meta"]["count"], 5);
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5);
+        assert_eq!(results[0]["id"], "w1");
+        assert_eq!(results[4]["id"], "w5");
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pagination_blocks_cross_origin_and_ssrf_links() {
+        let (evil_url, evil_handle) = spawn_mock_http_server(move |_method, _target, _headers| {
+            (200, vec![], r#"[{"secret":"should-never-be-fetched"}]"#.to_string())
+        })
+        .await;
+
+        let evil_next = format!("{evil_url}/steal");
+        let (base_url, server_handle) = spawn_mock_http_server(move |_method, target, _headers| {
+            match target {
+                "/cross-origin-link" => (
+                    200,
+                    vec![("Link".to_string(), format!(r#"<{evil_next}>; rel="next""#))],
+                    r#"[{"id":1}]"#.to_string(),
+                ),
+                "/metadata-next" => (
+                    200,
+                    vec![],
+                    r#"{"items":[{"id":1}],"next":"http://169.254.169.254/latest/meta-data/"}"#
+                        .to_string(),
+                ),
+                _ => (404, vec![], "[]".to_string()),
+            }
+        })
+        .await;
+
+        // 1) Cross-origin Link header blocked on HostHttpClient
+        let u1 = format!("{base_url}/cross-origin-link");
+        let err1 = tokio::task::spawn_blocking(move || {
+            let c = HostHttpClient::new(
+                vec!["127.0.0.1".to_string()],
+                true,
+                Duration::from_secs(5),
+                1024 * 1024,
+                4,
+            )
+            .unwrap();
+            c.get_raw_paginated(&u1, 5).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(
+            err1.contains("SSRF blocked") && err1.contains("cross-origin"),
+            "expected cross-origin SSRF block, got: {err1}"
+        );
+
+        // 2) Cloud metadata IP in JSON `next` field blocked on CompiledOpenApi
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert("meta_next".to_string(), "GET /metadata-next".to_string());
+        let cfg = RestConfig {
+            base_url: base_url.clone(),
+            headers: BTreeMap::new(),
+            read_only: true,
+            allow_methods: Vec::new(),
+            allow_private_net: true,
+            timeout_ms: Some(5000),
+            max_concurrency: None,
+            max_retries: None,
+            cache_ttl_secs: None,
+            endpoints,
+        };
+        let compiled = CompiledOpenApi::compile_rest(
+            "ssrf",
+            &cfg,
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .unwrap();
+        let mut args = Map::new();
+        args.insert("paginate".to_string(), Value::Bool(true));
+        let err2 = compiled.call_owned("ssrf_meta_next", args).await.unwrap_err();
+        assert!(
+            err2.contains("SSRF blocked"),
+            "expected SSRF block on metadata pagination link, got: {err2}"
+        );
+
+        server_handle.abort();
+        evil_handle.abort();
+    }
+
+    #[test]
+    fn pagination_flags_skip_colliding_operation_params() {
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            "custom".to_string(),
+            "GET /items?paginate&max-pages:int".to_string(),
+        );
+        let cfg = RestConfig {
+            base_url: "https://api.example.com".to_string(),
+            headers: BTreeMap::new(),
+            read_only: true,
+            allow_methods: Vec::new(),
+            allow_private_net: false,
+            timeout_ms: None,
+            max_concurrency: None,
+            max_retries: None,
+            cache_ttl_secs: None,
+            endpoints,
+        };
+        let compiled = CompiledOpenApi::compile_rest(
+            "col",
+            &cfg,
+            Duration::from_secs(5),
+            1024 * 1024,
+        )
+        .unwrap();
+        let tool = &compiled.tools()[0];
+        // Must not duplicate paginate or max-pages flags when op already defines them.
+        assert_eq!(tool.params.iter().filter(|p| p.name == "paginate").count(), 1);
+        assert_eq!(tool.params.iter().filter(|p| p.name == "max-pages").count(), 1);
+        let op = compiled.ops.get("col_custom").unwrap();
+        assert!(!op.has_paginate_flag);
+        assert!(!op.has_max_pages_flag);
     }
 }
