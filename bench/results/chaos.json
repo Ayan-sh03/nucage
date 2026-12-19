@@ -1,64 +1,64 @@
 {
-  "generated_at": "unix:1797437341",
+  "generated_at": "unix:1797616329",
   "total_scenarios": 8,
   "passed_scenarios": 8,
   "failed_scenarios": 0,
   "total_checks": 134,
   "passed_checks": 134,
-  "total_elapsed_ms": 7665.626837999999,
-  "peak_rss_mb": 570.97265625,
+  "total_elapsed_ms": 6595.860096,
+  "peak_rss_mb": 570.78125,
   "scenarios": [
     {
       "id": "recursion_bomb",
       "name": "Recursion bomb",
       "passed": true,
-      "elapsed_ms": 1.268527,
+      "elapsed_ms": 1.042905,
       "cpu_ms": 0.0,
-      "rss_mb": 14.53515625,
+      "rss_mb": 14.09375,
       "checks_passed": 3,
       "checks_total": 3,
-      "details": "direct=0.80ms, mutual=0.26ms -> clean runtime_error, process alive"
+      "details": "direct=0.61ms, mutual=0.26ms -> clean runtime_error, process alive"
     },
     {
       "id": "memory_bomb",
       "name": "Exponential string & memory bomb",
       "passed": true,
-      "elapsed_ms": 66.426954,
-      "cpu_ms": 60.0,
-      "rss_mb": 22.4765625,
+      "elapsed_ms": 103.674003,
+      "cpu_ms": 100.0,
+      "rss_mb": 22.22265625,
       "checks_passed": 4,
       "checks_total": 4,
-      "details": "str_bomb=runtime_error (11.9ms), range_5m=runtime_error (0.1ms), stream_5m=runtime_error (54.2ms)"
+      "details": "str_bomb=runtime_error (19.5ms), range_5m=runtime_error (0.1ms), stream_5m=runtime_error (83.9ms)"
     },
     {
       "id": "runaway_truncation",
       "name": "50 MB runaway output + UTF-8 emoji boundary truncation",
       "passed": true,
-      "elapsed_ms": 2326.043612,
-      "cpu_ms": 2210.0,
-      "rss_mb": 300.27734375,
+      "elapsed_ms": 1186.749581,
+      "cpu_ms": 1190.0,
+      "rss_mb": 300.1484375,
       "checks_passed": 17,
       "checks_total": 17,
-      "details": "50MB (105917 rows) -> 32768B in 0.11ms; 16/16 emoji boundary offsets valid JSON <=32KiB (max 0.21ms)"
+      "details": "50MB (105917 rows) -> 32768B in 0.24ms; 16/16 emoji boundary offsets valid JSON <=32KiB (max 0.35ms)"
     },
     {
       "id": "oversized_script",
       "name": "Oversized script bomb (512 KiB)",
       "passed": true,
-      "elapsed_ms": 0.5669040000000001,
+      "elapsed_ms": 0.27885,
       "cpu_ms": 0.0,
-      "rss_mb": 300.27734375,
+      "rss_mb": 300.1484375,
       "checks_passed": 2,
       "checks_total": 2,
-      "details": "512KiB rejected by MAX_SCRIPT_BYTES (256KiB) in 9µs / 2µs"
+      "details": "512KiB rejected by MAX_SCRIPT_BYTES (256KiB) in 10µs / 3µs"
     },
     {
       "id": "escape_fuzz",
       "name": "Adversarial sandbox escape fuzz (60+ payloads + oracle)",
       "passed": true,
-      "elapsed_ms": 3.6990019999999997,
-      "cpu_ms": 10.0,
-      "rss_mb": 300.40234375,
+      "elapsed_ms": 0.850946,
+      "cpu_ms": 0.0,
+      "rss_mb": 300.2109375,
       "checks_passed": 80,
       "checks_total": 80,
       "details": "80/80 blocked (75 escape payloads + 3 oracle checks + benign raw string + zero file writes)"
@@ -67,20 +67,20 @@
       "id": "timeout_storm",
       "name": "Concurrent timeout storm (8 loops + 20 fast queries)",
       "passed": true,
-      "elapsed_ms": 939.503945,
+      "elapsed_ms": 940.108983,
       "cpu_ms": 2390.0,
-      "rss_mb": 301.0390625,
+      "rss_mb": 301.0078125,
       "checks_passed": 4,
       "checks_total": 4,
-      "details": "20/20 fast queries in 0.9ms (max 250 µs), 8/8 timeouts fired, 0 leaked CPU ticks"
+      "details": "20/20 fast queries in 6.4ms (max 185 µs), 8/8 timeouts fired, 0 leaked CPU ticks"
     },
     {
       "id": "edge_value_fuzz",
       "name": "NaN / Infinity / deep nesting / malformed syntax fuzz",
       "passed": true,
-      "elapsed_ms": 7.0160860000000005,
-      "cpu_ms": 10.0,
-      "rss_mb": 242.109375,
+      "elapsed_ms": 6.793414,
+      "cpu_ms": 0.0,
+      "rss_mb": 241.91015625,
       "checks_passed": 18,
       "checks_total": 18,
       "details": "18/18 edge/fuzz inputs returned valid JSON or structured JSON error, 0 panics"
@@ -89,12 +89,12 @@
       "id": "evil_upstream_mcp",
       "name": "Live evil upstream MCP chaos + MCP stdio roundtrip",
       "passed": true,
-      "elapsed_ms": 4315.216365,
-      "cpu_ms": 0.0,
-      "rss_mb": 242.234375,
+      "elapsed_ms": 4352.01115,
+      "cpu_ms": 10.0,
+      "rss_mb": 242.09765625,
       "checks_passed": 6,
       "checks_total": 6,
-      "details": "ping=27ms, hang_timeout=2030ms, sigkill_eof=24ms, malformed=2026ms, orphans=0, mcp_stdio=7ms"
+      "details": "ping=38ms, hang_timeout=2037ms, sigkill_eof=33ms, malformed=2034ms, orphans=0, mcp_stdio=9ms"
     }
   ]
 }
