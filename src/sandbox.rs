@@ -23,11 +23,13 @@ use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
@@ -44,6 +46,13 @@ const MAX_ALLOC_STRING_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ALLOC_LIST_LEN: usize = 250_000;
 const DEFAULT_IO_PAR_EACH_THREADS: usize = 16;
 const MAX_IO_PAR_EACH_THREADS: usize = 32;
+const SESSION_MAX_KEYS: usize = 64;
+const SESSION_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const SESSION_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const SESSION_PREVIEW_MAX_CHARS: usize = 256;
+const SESSION_MAX_DEPTH: usize = 128;
+
+static SESSION_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum ParamKind {
@@ -213,6 +222,17 @@ impl HttpGet {
                 SyntaxShape::String,
                 "URL to fetch (must match an allowlisted --allow-host entry)",
             )
+            .switch(
+                "paginate",
+                "Follow Link/cursor pagination automatically",
+                None,
+            )
+            .named(
+                "max-pages",
+                SyntaxShape::Int,
+                "Maximum pages to fetch when --paginate is set (default 5, max 20)",
+                None,
+            )
             .description("Perform a read-only HTTP GET request to an allowlisted host.")
             .input_output_type(Type::Nothing, Type::Any)
             .category(Category::Experimental);
@@ -245,8 +265,16 @@ impl Command for HttpGet {
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
         let url: String = call.req(engine_state, stack, 0)?;
+        let paginate = call.has_flag(engine_state, stack, "paginate")?;
+        let max_pages_arg: Option<i64> = call.get_flag(engine_state, stack, "max-pages")?;
+        let max_pages = max_pages_arg.unwrap_or(5).clamp(1, 20) as usize;
         let _audit_guard = AuditThreadGuard::enter(self.audit_table.lookup_for_engine(engine_state));
-        let response = self.client.get_raw(&url).map_err(|e| {
+        let response = if paginate {
+            self.client.get_raw_paginated(&url, max_pages)
+        } else {
+            self.client.get_raw(&url)
+        }
+        .map_err(|e| {
             let msg = if e.trim_start().starts_with("sandbox: ") {
                 serde_json::json!({
                     "kind": "sandbox_error",
@@ -916,6 +944,936 @@ fn script_needs_closure_debugger(ws: &StateWorkingSet) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+fn thread_cpu_time_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid mutable pointer to `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn thread_cpu_time_us() -> u64 {
+    0
+}
+
+fn validate_cache_key(key: &str) -> std::result::Result<(), String> {
+    if key.is_empty() || key.len() > 64 {
+        return Err(
+            "sandbox: cache key must be 1..=64 ASCII characters matching [a-zA-Z0-9_-]".to_string(),
+        );
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "sandbox: invalid cache key `{key}` (only [a-zA-Z0-9_-] characters are allowed)"
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_and_measure_nu_value(
+    val: Value,
+    max_bytes: usize,
+    span: Span,
+    depth: usize,
+    acc_bytes: &mut usize,
+) -> std::result::Result<Value, ShellError> {
+    if depth > SESSION_MAX_DEPTH {
+        return Err(ShellError::GenericError {
+            error: "nesting depth exceeded".into(),
+            msg: format!("sandbox: cache value nesting depth exceeded {SESSION_MAX_DEPTH} levels"),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        });
+    }
+    let add_bytes = |acc: &mut usize, delta: usize| -> std::result::Result<(), ShellError> {
+        *acc = acc.saturating_add(delta);
+        if *acc > max_bytes {
+            return Err(memory_limit_shell_err(
+                format!(
+                    "sandbox: cache entry exceeded maximum size ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    };
+
+    match val {
+        Value::Nothing { .. } => {
+            add_bytes(acc_bytes, 4)?;
+            Ok(Value::nothing(Span::unknown()))
+        }
+        Value::Bool { val, .. } => {
+            add_bytes(acc_bytes, 5)?;
+            Ok(Value::bool(val, Span::unknown()))
+        }
+        Value::Int { val, .. } => {
+            add_bytes(acc_bytes, 8)?;
+            Ok(Value::int(val, Span::unknown()))
+        }
+        Value::Float { val, .. } => {
+            add_bytes(acc_bytes, 8)?;
+            Ok(Value::float(val, Span::unknown()))
+        }
+        Value::Date { val, .. } => {
+            add_bytes(acc_bytes, 32)?;
+            Ok(Value::date(val, Span::unknown()))
+        }
+        Value::String { val, .. } => {
+            add_bytes(acc_bytes, val.len().saturating_add(2))?;
+            Ok(Value::string(val, Span::unknown()))
+        }
+        Value::List { vals, .. } => {
+            if vals.len() > MAX_ALLOC_LIST_LEN {
+                return Err(memory_limit_shell_err(
+                    format!(
+                        "sandbox: cache set exceeded maximum of {MAX_ALLOC_LIST_LEN} list elements"
+                    ),
+                    span,
+                ));
+            }
+            add_bytes(acc_bytes, 2)?;
+            let mut out = Vec::with_capacity(vals.len());
+            for (i, item) in vals.into_iter().enumerate() {
+                if i > 0 {
+                    add_bytes(acc_bytes, 1)?;
+                }
+                out.push(normalize_and_measure_nu_value(
+                    item,
+                    max_bytes,
+                    span,
+                    depth + 1,
+                    acc_bytes,
+                )?);
+            }
+            Ok(Value::list(out, Span::unknown()))
+        }
+        Value::Record { val, .. } => {
+            add_bytes(acc_bytes, 2)?;
+            let inner = val.into_owned();
+            let mut out = Record::with_capacity(inner.len());
+            for (i, (k, v)) in inner.into_iter().enumerate() {
+                if i > 0 {
+                    add_bytes(acc_bytes, 1)?;
+                }
+                add_bytes(acc_bytes, k.len().saturating_add(3))?;
+                let norm_v =
+                    normalize_and_measure_nu_value(v, max_bytes, span, depth + 1, acc_bytes)?;
+                out.push(k, norm_v);
+            }
+            Ok(Value::record(out, Span::unknown()))
+        }
+        Value::Error { error, .. } => Err(*error),
+        other => Err(ShellError::GenericError {
+            error: "unsupported cache value type".into(),
+            msg: format!(
+                "cannot store {} in session cache (only JSON-compatible values are supported)",
+                other.get_type()
+            ),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        }),
+    }
+}
+
+fn materialize_cache_input(
+    engine_state: &EngineState,
+    span: Span,
+    input: PipelineData,
+) -> std::result::Result<(Value, usize), ShellError> {
+    match input {
+        PipelineData::Empty => Ok((Value::nothing(Span::unknown()), 4)),
+        PipelineData::Value(val, _) => {
+            let mut bytes = 0usize;
+            let norm =
+                normalize_and_measure_nu_value(val, SESSION_MAX_ENTRY_BYTES, span, 0, &mut bytes)?;
+            Ok((norm, bytes))
+        }
+        PipelineData::ListStream(stream, _) => {
+            let mut vals = Vec::new();
+            let mut bytes = 2usize;
+            for (i, item) in stream.into_iter().enumerate() {
+                if (i & 4095) == 0 {
+                    engine_state.signals().check(&span)?;
+                }
+                if vals.len() >= MAX_ALLOC_LIST_LEN {
+                    return Err(memory_limit_shell_err(
+                        format!(
+                            "sandbox: cache set exceeded maximum of {MAX_ALLOC_LIST_LEN} list elements"
+                        ),
+                        span,
+                    ));
+                }
+                if i > 0 {
+                    bytes = bytes.saturating_add(1);
+                    if bytes > SESSION_MAX_ENTRY_BYTES {
+                        return Err(memory_limit_shell_err(
+                            format!(
+                                "sandbox: cache entry exceeded maximum size ({} MiB)",
+                                SESSION_MAX_ENTRY_BYTES / (1024 * 1024)
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                let norm = normalize_and_measure_nu_value(
+                    item.unwrap_error()?,
+                    SESSION_MAX_ENTRY_BYTES,
+                    span,
+                    1,
+                    &mut bytes,
+                )?;
+                vals.push(norm);
+            }
+            Ok((Value::list(vals, Span::unknown()), bytes))
+        }
+        PipelineData::ByteStream(stream, _) => {
+            if let Some(mut reader) = stream.reader() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    engine_state.signals().check(&span)?;
+                    let n = reader.read(&mut chunk).map_err(|e| ShellError::GenericError {
+                        error: "cache set stream read failed".into(),
+                        msg: e.to_string(),
+                        span: Some(span),
+                        help: None,
+                        inner: vec![],
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() + n + 2 > SESSION_MAX_ENTRY_BYTES {
+                        return Err(memory_limit_shell_err(
+                            format!(
+                                "sandbox: cache entry exceeded maximum size ({} MiB)",
+                                SESSION_MAX_ENTRY_BYTES / (1024 * 1024)
+                            ),
+                            span,
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let s = String::from_utf8_lossy(&buf).into_owned();
+                let approx = s.len().saturating_add(2);
+                Ok((Value::string(s, Span::unknown()), approx))
+            } else {
+                Ok((Value::nothing(Span::unknown()), 4))
+            }
+        }
+    }
+}
+
+fn inspect_value_metadata(val: &Value) -> (&'static str, usize, Vec<String>) {
+    match val {
+        Value::List { vals, .. } => {
+            let is_table = !vals.is_empty()
+                && vals
+                    .iter()
+                    .take(64)
+                    .all(|item| matches!(item, Value::Record { .. }));
+            let kind = if is_table { "table" } else { "list" };
+            let cols = match vals.first() {
+                Some(Value::Record { val: rec, .. }) => {
+                    rec.columns().take(64).cloned().collect::<Vec<String>>()
+                }
+                _ => Vec::new(),
+            };
+            (kind, vals.len(), cols)
+        }
+        Value::Record { val: rec, .. } => (
+            "record",
+            1,
+            rec.columns().take(64).cloned().collect::<Vec<String>>(),
+        ),
+        Value::String { .. } => ("string", 1, Vec::new()),
+        Value::Int { .. } => ("int", 1, Vec::new()),
+        Value::Float { .. } => ("float", 1, Vec::new()),
+        Value::Bool { .. } => ("bool", 1, Vec::new()),
+        Value::Date { .. } => ("datetime", 1, Vec::new()),
+        Value::Nothing { .. } => ("null", 0, Vec::new()),
+        _ => ("other", 1, Vec::new()),
+    }
+}
+
+fn write_preview_snippet(val: &Value, max_chars: usize) -> String {
+    struct PreviewBuf {
+        out: String,
+        chars: usize,
+        limit: usize,
+        truncated: bool,
+    }
+
+    impl PreviewBuf {
+        fn push_str(&mut self, s: &str) {
+            if self.truncated {
+                return;
+            }
+            for ch in s.chars() {
+                if self.chars >= self.limit {
+                    self.truncated = true;
+                    return;
+                }
+                self.out.push(ch);
+                self.chars += 1;
+            }
+        }
+
+        fn push_json_str(&mut self, s: &str) {
+            self.push_str("\"");
+            for ch in s.chars() {
+                if self.truncated {
+                    return;
+                }
+                match ch {
+                    '"' => self.push_str("\\\""),
+                    '\\' => self.push_str("\\\\"),
+                    '\n' => self.push_str("\\n"),
+                    '\r' => self.push_str("\\r"),
+                    '\t' => self.push_str("\\t"),
+                    c if (c as u32) < 0x20 => self.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => {
+                        if self.chars >= self.limit {
+                            self.truncated = true;
+                            return;
+                        }
+                        self.out.push(c);
+                        self.chars += 1;
+                    }
+                }
+            }
+            self.push_str("\"");
+        }
+
+        fn write_val(&mut self, val: &Value, depth: usize) {
+            if self.truncated {
+                return;
+            }
+            if depth > 16 {
+                self.push_str("...");
+                self.truncated = true;
+                return;
+            }
+            match val {
+                Value::Nothing { .. } => self.push_str("null"),
+                Value::Bool { val, .. } => self.push_str(if *val { "true" } else { "false" }),
+                Value::Int { val, .. } => self.push_str(&val.to_string()),
+                Value::Float { val, .. } => {
+                    if let Some(n) = serde_json::Number::from_f64(*val) {
+                        self.push_str(&n.to_string());
+                    } else {
+                        self.push_str("null");
+                    }
+                }
+                Value::Date { val, .. } => self.push_json_str(&val.to_rfc3339()),
+                Value::String { val, .. } => self.push_json_str(val),
+                Value::List { vals, .. } => {
+                    self.push_str("[");
+                    for (i, item) in vals.iter().enumerate() {
+                        if self.truncated {
+                            return;
+                        }
+                        if i > 0 {
+                            self.push_str(",");
+                        }
+                        self.write_val(item, depth + 1);
+                    }
+                    self.push_str("]");
+                }
+                Value::Record { val, .. } => {
+                    self.push_str("{");
+                    for (i, (k, v)) in val.iter().enumerate() {
+                        if self.truncated {
+                            return;
+                        }
+                        if i > 0 {
+                            self.push_str(",");
+                        }
+                        self.push_json_str(k);
+                        self.push_str(":");
+                        self.write_val(v, depth + 1);
+                    }
+                    self.push_str("}");
+                }
+                other => self.push_json_str(&format!("<{}>", other.get_type())),
+            }
+        }
+    }
+
+    let target = match val {
+        Value::List { vals, .. } if !vals.is_empty() => &vals[0],
+        other => other,
+    };
+    let mut buf = PreviewBuf {
+        out: String::with_capacity(max_chars.min(256)),
+        chars: 0,
+        limit: max_chars,
+        truncated: false,
+    };
+    buf.write_val(target, 0);
+    if buf.truncated && max_chars >= 3 {
+        let keep = max_chars - 3;
+        let mut truncated_out: String = buf.out.chars().take(keep).collect();
+        truncated_out.push_str("...");
+        truncated_out
+    } else {
+        buf.out
+    }
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct SessionEntry {
+    value: Value,
+    rows: usize,
+    #[allow(dead_code)]
+    cols: Vec<String>,
+    kind: &'static str,
+    approx_bytes: usize,
+    #[allow(dead_code)]
+    updated_at: u64,
+    last_used: AtomicU64,
+}
+
+struct SessionSetSummary {
+    kind: &'static str,
+    rows: usize,
+    cols: Vec<String>,
+    approx_bytes: usize,
+    preview: String,
+}
+
+struct SessionListItem {
+    key: String,
+    kind: &'static str,
+    rows: usize,
+    approx_bytes: usize,
+}
+
+struct SessionStoreInner {
+    entries: HashMap<String, SessionEntry>,
+    total_bytes: usize,
+    /// Pre-built `Value::Record` (`SharedCow<Record>`) of all current cache entries,
+    /// rebuilt only on mutation so `execute_with_options` clones `$cache` in O(1).
+    snapshot: Value,
+}
+
+impl SessionStoreInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            snapshot: Value::record(Record::new(), Span::unknown()),
+        }
+    }
+
+    fn rebuild_snapshot(&mut self) {
+        let mut keys: Vec<&String> = self.entries.keys().collect();
+        keys.sort();
+        let mut rec = Record::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.entries.get(k) {
+                rec.push(k.clone(), entry.value.clone());
+            }
+        }
+        self.snapshot = Value::record(rec, Span::unknown());
+    }
+}
+
+struct SessionStore {
+    inner: RwLock<SessionStoreInner>,
+    key_count: AtomicUsize,
+    total_bytes: AtomicUsize,
+    clock: AtomicU64,
+}
+
+impl SessionStore {
+    fn new() -> Self {
+        Self {
+            inner: RwLock::new(SessionStoreInner::new()),
+            key_count: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            clock: AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.key_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn snapshot_record(&self, empty: &Value) -> Value {
+        if self.key_count.load(Ordering::Acquire) == 0 {
+            return empty.clone();
+        }
+        self.inner
+            .read()
+            .map(|g| g.snapshot.clone())
+            .unwrap_or_else(|_| empty.clone())
+    }
+
+    fn set(
+        &self,
+        key: String,
+        value: Value,
+        approx_bytes: usize,
+    ) -> std::result::Result<SessionSetSummary, String> {
+        validate_cache_key(&key)?;
+        if approx_bytes > SESSION_MAX_ENTRY_BYTES {
+            return Err(format!(
+                "sandbox: cache entry `{key}` ({approx_bytes} bytes) exceeded maximum entry size (16 MiB)"
+            ));
+        }
+
+        let (kind, rows, cols) = inspect_value_metadata(&value);
+        let preview = write_preview_snippet(&value, SESSION_PREVIEW_MAX_CHARS);
+        let updated_at = unix_timestamp_secs();
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+
+        // Evict LRU entries until both key count and total byte limits are satisfied.
+        while guard.entries.len() >= SESSION_MAX_KEYS
+            || guard.total_bytes.saturating_add(approx_bytes) > SESSION_MAX_TOTAL_BYTES
+        {
+            let Some(evict_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&evict_key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+
+        let summary_cols = cols.clone();
+        guard.entries.insert(
+            key,
+            SessionEntry {
+                value,
+                rows,
+                cols,
+                kind,
+                approx_bytes,
+                updated_at,
+                last_used: AtomicU64::new(tick),
+            },
+        );
+        guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
+        guard.rebuild_snapshot();
+        self.key_count.store(guard.entries.len(), Ordering::Release);
+        self.total_bytes.store(guard.total_bytes, Ordering::Release);
+
+        Ok(SessionSetSummary {
+            kind,
+            rows,
+            cols: summary_cols,
+            approx_bytes,
+            preview,
+        })
+    }
+
+    fn get(&self, key: &str) -> std::result::Result<Value, Vec<String>> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(key) {
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+            entry.last_used.store(tick, Ordering::Relaxed);
+            Ok(entry.value.clone())
+        } else {
+            let mut keys: Vec<String> = guard.entries.keys().cloned().collect();
+            keys.sort();
+            Err(keys)
+        }
+    }
+
+    fn list(&self) -> Vec<SessionListItem> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<SessionListItem> = guard
+            .entries
+            .iter()
+            .map(|(k, e)| SessionListItem {
+                key: k.clone(),
+                kind: e.kind,
+                rows: e.rows,
+                approx_bytes: e.approx_bytes,
+            })
+            .collect();
+        items.sort_by(|a, b| a.key.cmp(&b.key));
+        items
+    }
+
+    fn keys(&self) -> Vec<String> {
+        if self.key_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = guard.entries.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    fn drop_key(&self, key: &str) -> bool {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(removed) = guard.entries.remove(key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+            guard.rebuild_snapshot();
+            self.key_count.store(guard.entries.len(), Ordering::Release);
+            self.total_bytes.store(guard.total_bytes, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&self) -> usize {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let count = guard.entries.len();
+        if count > 0 {
+            guard.entries.clear();
+            guard.total_bytes = 0;
+            guard.snapshot = Value::record(Record::new(), Span::unknown());
+            self.key_count.store(0, Ordering::Release);
+            self.total_bytes.store(0, Ordering::Release);
+        }
+        count
+    }
+
+    fn to_json_map(&self) -> Result<Map<String, JsonValue>> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<&String> = guard.entries.keys().collect();
+        keys.sort();
+        let mut map = Map::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = guard.entries.get(k) {
+                let json_val = nu_to_json(&entry.value)
+                    .map_err(|e| anyhow!("serializing session cache key `{k}`: {e}"))?;
+                map.insert(k.clone(), json_val);
+            }
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Clone)]
+struct CacheSet {
+    store: Arc<SessionStore>,
+    signature: Signature,
+}
+
+impl CacheSet {
+    fn new(store: Arc<SessionStore>) -> Self {
+        let signature = Signature::build("cache set")
+            .required(
+                "key",
+                SyntaxShape::String,
+                "Session cache key ([a-zA-Z0-9_-]{1,64})",
+            )
+            .description(
+                "Store pipeline input in the persistent in-sandbox session cache and return a compact schema/preview record.",
+            )
+            .input_output_type(Type::Any, Type::Record(vec![].into()))
+            .category(Category::Experimental);
+        Self { store, signature }
+    }
+}
+
+impl Command for CacheSet {
+    fn name(&self) -> &str {
+        "cache set"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "Store pipeline input in the persistent in-sandbox session cache and return a compact schema/preview record."
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let key: String = call.req(engine_state, stack, 0)?;
+        if let Err(msg) = validate_cache_key(&key) {
+            return Err(ShellError::GenericError {
+                error: "invalid cache key".into(),
+                msg,
+                span: Some(span),
+                help: None,
+                inner: vec![],
+            });
+        }
+        let (value, approx_bytes) = materialize_cache_input(engine_state, span, input)?;
+        let summary = self
+            .store
+            .set(key.clone(), value, approx_bytes)
+            .map_err(|msg| memory_limit_shell_err(msg, span))?;
+
+        let cols_val = Value::list(
+            summary
+                .cols
+                .into_iter()
+                .map(|c| Value::string(c, span))
+                .collect(),
+            span,
+        );
+        let mut rec = Record::with_capacity(6);
+        rec.push("key", Value::string(key, span));
+        rec.push("type", Value::string(summary.kind, span));
+        rec.push("rows", Value::int(summary.rows as i64, span));
+        rec.push("cols", cols_val);
+        rec.push("approx_bytes", Value::int(summary.approx_bytes as i64, span));
+        rec.push("preview", Value::string(summary.preview, span));
+        Ok(PipelineData::value(Value::record(rec, span), None))
+    }
+}
+
+#[derive(Clone)]
+struct CacheGet {
+    store: Arc<SessionStore>,
+    signature: Signature,
+}
+
+impl CacheGet {
+    fn new(store: Arc<SessionStore>) -> Self {
+        let signature = Signature::build("cache get")
+            .required("key", SyntaxShape::String, "Session cache key to retrieve")
+            .description("Retrieve a stored value from the in-sandbox session cache.")
+            .input_output_type(Type::Nothing, Type::Any)
+            .category(Category::Experimental);
+        Self { store, signature }
+    }
+}
+
+impl Command for CacheGet {
+    fn name(&self) -> &str {
+        "cache get"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "Retrieve a stored value from the in-sandbox session cache."
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let key: String = call.req(engine_state, stack, 0)?;
+        match self.store.get(&key) {
+            Ok(val) => Ok(PipelineData::value(val.with_span(span), None)),
+            Err(available) => {
+                let msg = if available.is_empty() {
+                    format!("cache key `{key}` not found (session cache is empty)")
+                } else {
+                    format!(
+                        "cache key `{key}` not found. Available keys: [{}]",
+                        available.join(", ")
+                    )
+                };
+                Err(ShellError::GenericError {
+                    error: "cache key not found".into(),
+                    msg,
+                    span: Some(span),
+                    help: Some("Run `cache list` to inspect stored session cache keys.".into()),
+                    inner: vec![],
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CacheList {
+    store: Arc<SessionStore>,
+    signature: Signature,
+}
+
+impl CacheList {
+    fn new(store: Arc<SessionStore>) -> Self {
+        let signature = Signature::build("cache list")
+            .description("List all keys stored in the in-sandbox session cache.")
+            .input_output_type(Type::Nothing, Type::Any)
+            .category(Category::Experimental);
+        Self { store, signature }
+    }
+}
+
+impl Command for CacheList {
+    fn name(&self) -> &str {
+        "cache list"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "List all keys stored in the in-sandbox session cache."
+    }
+
+    fn run(
+        &self,
+        _engine_state: &EngineState,
+        _stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let rows: Vec<Value> = self
+            .store
+            .list()
+            .into_iter()
+            .map(|item| {
+                let mut rec = Record::with_capacity(4);
+                rec.push("key", Value::string(item.key, span));
+                rec.push("type", Value::string(item.kind, span));
+                rec.push("rows", Value::int(item.rows as i64, span));
+                rec.push("approx_bytes", Value::int(item.approx_bytes as i64, span));
+                Value::record(rec, span)
+            })
+            .collect();
+        Ok(PipelineData::value(Value::list(rows, span), None))
+    }
+}
+
+#[derive(Clone)]
+struct CacheDrop {
+    store: Arc<SessionStore>,
+    signature: Signature,
+}
+
+impl CacheDrop {
+    fn new(store: Arc<SessionStore>) -> Self {
+        let signature = Signature::build("cache drop")
+            .required("key", SyntaxShape::String, "Session cache key to delete")
+            .description("Delete a single key from the in-sandbox session cache.")
+            .input_output_type(Type::Nothing, Type::Record(vec![].into()))
+            .category(Category::Experimental);
+        Self { store, signature }
+    }
+}
+
+impl Command for CacheDrop {
+    fn name(&self) -> &str {
+        "cache drop"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "Delete a single key from the in-sandbox session cache."
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let key: String = call.req(engine_state, stack, 0)?;
+        let dropped = self.store.drop_key(&key);
+        let mut rec = Record::with_capacity(2);
+        rec.push("dropped", Value::bool(dropped, span));
+        rec.push("key", Value::string(key, span));
+        Ok(PipelineData::value(Value::record(rec, span), None))
+    }
+}
+
+#[derive(Clone)]
+struct CacheClear {
+    store: Arc<SessionStore>,
+    signature: Signature,
+}
+
+impl CacheClear {
+    fn new(store: Arc<SessionStore>) -> Self {
+        let signature = Signature::build("cache clear")
+            .description("Clear all keys from the in-sandbox session cache.")
+            .input_output_type(Type::Nothing, Type::Record(vec![].into()))
+            .category(Category::Experimental);
+        Self { store, signature }
+    }
+}
+
+impl Command for CacheClear {
+    fn name(&self) -> &str {
+        "cache clear"
+    }
+
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    fn description(&self) -> &str {
+        "Clear all keys from the in-sandbox session cache."
+    }
+
+    fn run(
+        &self,
+        _engine_state: &EngineState,
+        _stack: &mut Stack,
+        call: &Call,
+        _input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let span = call.head;
+        let cleared = self.store.clear();
+        let mut rec = Record::with_capacity(1);
+        rec.push("cleared", Value::int(cleared as i64, span));
+        Ok(PipelineData::value(Value::record(rec, span), None))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecOptions {
     pub timeout: Option<Duration>,
@@ -925,11 +1883,16 @@ pub struct ExecOptions {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ExecAudit {
     pub upstream_calls: usize,
+    pub cache_hits: usize,
     pub hosts: Vec<String>,
     pub response_bytes: usize,
     pub output_bytes: usize,
     pub elapsed_ms: u128,
+    pub cpu_time_us: u64,
+    pub session_keys: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_sandbox: Option<crate::os_sandbox::OsSandboxReport>,
 }
 
 #[derive(Debug)]
@@ -947,6 +1910,7 @@ struct AuditSlot {
     /// Monotonic generation guard so late worker threads cannot pollute a reused slot.
     generation: AtomicU64,
     upstream_calls: AtomicUsize,
+    cache_hits: AtomicUsize,
     response_bytes: AtomicUsize,
     has_hosts: AtomicBool,
     hosts: Mutex<Vec<String>>,
@@ -960,6 +1924,7 @@ impl AuditSlot {
             token: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             upstream_calls: AtomicUsize::new(0),
+            cache_hits: AtomicUsize::new(0),
             response_bytes: AtomicUsize::new(0),
             has_hosts: AtomicBool::new(false),
             hosts: Mutex::new(Vec::new()),
@@ -989,6 +1954,7 @@ impl AuditTable {
         let slot = &self.slots[idx];
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         slot.upstream_calls.store(0, Ordering::Relaxed);
+        slot.cache_hits.store(0, Ordering::Relaxed);
         slot.response_bytes.store(0, Ordering::Relaxed);
         if slot.has_hosts.swap(false, Ordering::AcqRel) {
             slot.hosts.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -998,6 +1964,7 @@ impl AuditTable {
         AuditSlotGuard {
             table: Arc::clone(self),
             idx,
+            generation,
         }
     }
 
@@ -1025,12 +1992,29 @@ impl AuditTable {
 struct AuditSlotGuard {
     table: Arc<AuditTable>,
     idx: usize,
+    generation: u64,
 }
 
 impl AuditSlotGuard {
-    fn snapshot(&self, output_bytes: usize, elapsed_ms: u128, truncated: bool) -> ExecAudit {
+    fn handle(&self) -> AuditHandle {
+        AuditHandle {
+            table: Arc::clone(&self.table),
+            idx: self.idx,
+            generation: self.generation,
+        }
+    }
+
+    fn snapshot(
+        &self,
+        output_bytes: usize,
+        elapsed_ms: u128,
+        cpu_time_us: u64,
+        session_keys: usize,
+        truncated: bool,
+    ) -> ExecAudit {
         let slot = &self.table.slots[self.idx];
         let upstream_calls = slot.upstream_calls.load(Ordering::Acquire);
+        let cache_hits = slot.cache_hits.load(Ordering::Acquire);
         let response_bytes = slot.response_bytes.load(Ordering::Acquire);
         let hosts = if slot.has_hosts.load(Ordering::Acquire) {
             let mut h = slot.hosts.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1041,11 +2025,15 @@ impl AuditSlotGuard {
         };
         ExecAudit {
             upstream_calls,
+            cache_hits,
             hosts,
             response_bytes,
             output_bytes,
             elapsed_ms,
+            cpu_time_us,
+            session_keys,
             truncated,
+            os_sandbox: crate::os_sandbox::current_report(),
         }
     }
 }
@@ -1089,6 +2077,14 @@ impl AuditHandle {
             }
         }
     }
+
+    pub fn record_cache_hit(&self) {
+        let slot = &self.table.slots[self.idx];
+        if slot.generation.load(Ordering::Acquire) != self.generation {
+            return;
+        }
+        slot.cache_hits.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 thread_local! {
@@ -1126,6 +2122,16 @@ pub fn record_upstream_audit(host: Option<&str>, response_bytes: usize) {
     CURRENT_AUDIT.with(|cell| {
         if let Some(handle) = cell.borrow().as_ref() {
             handle.record(host, response_bytes);
+        }
+    });
+}
+
+/// Record an HTTP response cache hit into the active execution's `ExecAudit`.
+/// Safe to invoke from synchronous callers and `par-each` Rayon workers.
+pub fn record_cache_hit() {
+    CURRENT_AUDIT.with(|cell| {
+        if let Some(handle) = cell.borrow().as_ref() {
+            handle.record_cache_hit();
         }
     });
 }
@@ -1409,8 +2415,12 @@ pub struct Sandbox {
     eval_base: EngineState,
     /// Pre-declared read-only `$inputs` variable ID bound per call on `Stack`.
     inputs_var_id: VarId,
-    /// Pre-allocated empty record reused when `ExecOptions.inputs` is `None`.
+    /// Pre-declared read-only `$cache` variable ID bound per call on `Stack`.
+    cache_var_id: VarId,
+    /// Pre-allocated empty record reused when `ExecOptions.inputs` is `None` or `$cache` is empty.
     empty_inputs: Value,
+    /// Stateful bounded in-sandbox session cache (`$cache` + `cache set/get/list/drop/clear`).
+    session_store: Arc<SessionStore>,
     default_timeout: Duration,
     audit_table: Arc<AuditTable>,
     registry: Arc<ToolRegistry>,
@@ -1472,7 +2482,17 @@ impl Sandbox {
             )?))
         };
 
+        Self::with_host_http(registry, catalog, http_client, timeout)
+    }
+
+    pub fn with_host_http(
+        registry: Arc<ToolRegistry>,
+        catalog: Catalog,
+        http_client: Option<Arc<HostHttpClient>>,
+        timeout: Duration,
+    ) -> Result<Self> {
         let audit_table = Arc::new(AuditTable::new());
+        let session_store = Arc::new(SessionStore::new());
 
         // Build from a bare EngineState instead of `nu_cmd_lang::create_default_context()`
         // so file-loading and module/overlay/extern declarations (`use`, `module`,
@@ -1484,13 +2504,16 @@ impl Sandbox {
         config.recursion_limit = RECURSION_LIMIT;
         engine_state.config = Arc::new(config);
 
-        let (delta, inputs_var_id) = {
+        let (delta, inputs_var_id, cache_var_id) = {
             let mut working_set = StateWorkingSet::new(&engine_state);
 
-            // Pre-declare read-only `$inputs` so scripts can read host-preloaded data
-            // (`$inputs.<name>`) while `open`/`save` remain completely blocked.
+            // Pre-declare read-only `$inputs` and `$cache` so scripts can read
+            // host-preloaded data (`$inputs.<name>`) and persisted session values
+            // (`$cache.<key>`) while `open`/`save` remain completely blocked.
             let inputs_var_id =
                 working_set.add_variable(b"$inputs".to_vec(), Span::unknown(), Type::Any, false);
+            let cache_var_id =
+                working_set.add_variable(b"$cache".to_vec(), Span::unknown(), Type::Any, false);
 
             macro_rules! bind {
                 ( $( $command:expr ),* $(,)? ) => {
@@ -1605,6 +2628,12 @@ impl Sandbox {
                 nu_command::IntoFloat,
                 nu_command::IntoInt,
                 nu_command::IntoString,
+                // Stateful in-sandbox session cache
+                CacheSet::new(session_store.clone()),
+                CacheGet::new(session_store.clone()),
+                CacheList::new(session_store.clone()),
+                CacheDrop::new(session_store.clone()),
+                CacheClear::new(session_store.clone()),
             };
 
             for def in &catalog.tools {
@@ -1619,7 +2648,7 @@ impl Sandbox {
                 working_set.add_decl(Box::new(HttpGet::new(client, audit_table.clone())));
             }
 
-            (working_set.render(), inputs_var_id)
+            (working_set.render(), inputs_var_id, cache_var_id)
         };
 
         engine_state
@@ -1636,7 +2665,9 @@ impl Sandbox {
             parse_engine: engine_state,
             eval_base,
             inputs_var_id,
+            cache_var_id,
             empty_inputs: Value::record(Record::new(), Span::unknown()),
+            session_store,
             default_timeout: timeout,
             audit_table,
             registry,
@@ -1649,6 +2680,141 @@ impl Sandbox {
             timeouts: AtomicU64::new(0),
             truncated_count: AtomicU64::new(0),
         })
+    }
+
+    pub fn session_keys(&self) -> Vec<String> {
+        self.session_store.keys()
+    }
+
+    pub fn session_bytes(&self) -> usize {
+        self.session_store.total_bytes()
+    }
+
+    /// Atomically persist all current `$cache` entries to `path` as a JSON map
+    /// (with `0600` permissions on Unix).
+    /// Serialize the session store into an already-opened writable file descriptor.
+    /// Allows persisting `--session` even after Landlock blocks new `open()` syscalls.
+    pub fn save_session_to_file(&self, file: &mut fs::File) -> Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        let map = self.session_store.to_json_map()?;
+        let payload = serde_json::to_vec(&JsonValue::Object(map))?;
+        file.seek(SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn save_session(&self, path: &Path) -> Result<()> {
+        let map = self.session_store.to_json_map()?;
+        let payload = serde_json::to_vec(&JsonValue::Object(map))?;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session");
+        let seq = SESSION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
+
+        let write_result = (|| -> Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    /// Load a JSON map (<= 32 MiB) into the sandbox's `$cache` session store,
+    /// returning the number of keys loaded.
+    pub fn load_session(&self, path: &Path) -> Result<usize> {
+        let file = fs::File::open(path)?;
+        let cap = (SESSION_MAX_TOTAL_BYTES + 1) as u64;
+        let mut buf = Vec::new();
+        file.take(cap).read_to_end(&mut buf)?;
+        if buf.len() > SESSION_MAX_TOTAL_BYTES {
+            return Err(anyhow!(
+                "session file `{}` exceeds maximum size ({} MiB)",
+                path.display(),
+                SESSION_MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let parsed: JsonValue = serde_json::from_slice(&buf)?;
+        let JsonValue::Object(map) = parsed else {
+            return Err(anyhow!(
+                "session file `{}` must contain a JSON object map",
+                path.display()
+            ));
+        };
+        if map.len() > SESSION_MAX_KEYS {
+            return Err(anyhow!(
+                "session file `{}` contains {} keys (maximum is {SESSION_MAX_KEYS})",
+                path.display(),
+                map.len()
+            ));
+        }
+
+        let mut prepared = Vec::with_capacity(map.len());
+        let mut total_bytes = 0usize;
+        for (key, json_val) in map {
+            validate_cache_key(&key).map_err(|e| anyhow!(e))?;
+            let nu_val = json_to_nu_owned(json_val, Span::unknown());
+            let mut approx_bytes = 0usize;
+            let norm = normalize_and_measure_nu_value(
+                nu_val,
+                SESSION_MAX_ENTRY_BYTES,
+                Span::unknown(),
+                0,
+                &mut approx_bytes,
+            )
+            .map_err(|e| anyhow!("invalid session entry `{key}`: {e}"))?;
+            total_bytes = total_bytes.saturating_add(approx_bytes);
+            if total_bytes > SESSION_MAX_TOTAL_BYTES {
+                return Err(anyhow!(
+                    "session file `{}` exceeds maximum total cache size ({} MiB)",
+                    path.display(),
+                    SESSION_MAX_TOTAL_BYTES / (1024 * 1024)
+                ));
+            }
+            prepared.push((key, norm, approx_bytes));
+        }
+
+        let count = prepared.len();
+        for (key, value, approx_bytes) in prepared {
+            self.session_store
+                .set(key, value, approx_bytes)
+                .map_err(|e| anyhow!(e))?;
+        }
+        Ok(count)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -1875,6 +3041,7 @@ impl Sandbox {
 
         let audit_token = Arc::as_ptr(&engine_state.debugger) as usize;
         let audit_slot_guard = self.audit_table.activate(watchdog_guard.idx, audit_token);
+        let cpu_start_us = thread_cpu_time_us();
 
         let alloc_scope = if debug_tripped.is_none() {
             Some(AllocGuardScope::enter(interrupt))
@@ -1886,11 +3053,15 @@ impl Sandbox {
             Some(val) => json_to_nu_owned(val, Span::unknown()),
             None => self.empty_inputs.clone(),
         };
+        let nu_cache = self.session_store.snapshot_record(&self.empty_inputs);
         let inputs_var_id = self.inputs_var_id;
+        let cache_var_id = self.cache_var_id;
+        let _main_audit_guard = AuditThreadGuard::enter(Some(audit_slot_guard.handle()));
 
         let eval_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut stack = Stack::new();
             stack.add_var(inputs_var_id, nu_inputs);
+            stack.add_var(cache_var_id, nu_cache);
             let pipeline = if debug_tripped.is_some() {
                 eval_block::<WithDebug>(
                     &engine_state,
@@ -1930,6 +3101,7 @@ impl Sandbox {
         }));
         let was_timed_out = watchdog_guard.timed_out.load(Ordering::Acquire);
         drop(alloc_scope);
+        drop(_main_audit_guard);
 
         let result = match eval_res {
             Ok(out) => out,
@@ -1947,6 +3119,7 @@ impl Sandbox {
 
         let elapsed = started.elapsed();
         let elapsed_ms = elapsed.as_millis();
+        let cpu_time_us = thread_cpu_time_us().saturating_sub(cpu_start_us);
         let limit_ms = timeout.as_millis() as u64;
 
         if was_timed_out && !matches!(result, Err(EvalError::MemoryLimit(_))) {
@@ -1958,7 +3131,13 @@ impl Sandbox {
 
         let outcome = match result {
             Ok((json, value, truncated)) => {
-                let audit = audit_slot_guard.snapshot(json.len(), elapsed_ms, truncated);
+                let audit = audit_slot_guard.snapshot(
+                    json.len(),
+                    elapsed_ms,
+                    cpu_time_us,
+                    self.session_store.len(),
+                    truncated,
+                );
                 Ok(ExecOutcome {
                     value,
                     json,
@@ -3395,5 +4574,331 @@ mod tests {
             r#"[1 2] | par-each {|_| mut s = "aaaaaaaaaa"; for _ in 1..25 { $s = $s + $s }; $s | str length }"#,
         );
         assert!(bomb.is_err(), "par-each alloc bomb should be blocked");
+    }
+
+    #[test]
+    fn session_cache_set_get_dollar_cache_list_drop_clear() {
+        let sb = sandbox();
+
+        // Empty `$cache` is `{}` and read-only.
+        let empty = sb.execute("$cache").unwrap();
+        assert_eq!(empty.json, "{}");
+        assert_eq!(empty.audit.session_keys, 0);
+        assert!(sb.session_keys().is_empty());
+        assert_eq!(sb.session_bytes(), 0);
+
+        let mutate_err = sb.execute("$cache = {a: 1}").unwrap_err().to_string();
+        let mutate_payload: JsonValue = serde_json::from_str(&mutate_err).unwrap();
+        assert_eq!(mutate_payload["kind"], "parse_error", "{mutate_err}");
+
+        // Invalid keys are rejected.
+        for bad_key in ["", "has space", "bad.dot", "a/b", &"x".repeat(65)] {
+            let script = format!("[1 2 3] | cache set \"{bad_key}\"");
+            assert!(sb.execute(&script).is_err(), "should reject key `{bad_key}`");
+        }
+
+        // Turn 1: stash upstream table into `$cache` and inspect compact schema summary.
+        let set_out = sb
+            .execute("github list-prs --repo \"acme/api\" --state open | cache set open_prs")
+            .unwrap();
+        assert_eq!(set_out.value["key"], "open_prs");
+        assert_eq!(set_out.value["type"], "table");
+        let rows = set_out.value["rows"].as_u64().unwrap();
+        assert!(rows > 0);
+        let cols = set_out.value["cols"].as_array().unwrap();
+        assert!(!cols.is_empty());
+        assert!(set_out.value["approx_bytes"].as_u64().unwrap() > 0);
+        let preview = set_out.value["preview"].as_str().unwrap();
+        assert!(!preview.is_empty());
+        assert!(preview.chars().count() <= SESSION_PREVIEW_MAX_CHARS);
+        assert_eq!(set_out.audit.session_keys, 1);
+        assert_eq!(sb.session_keys(), vec!["open_prs".to_string()]);
+        assert!(sb.session_bytes() > 0);
+
+        // Turn 2: query `$cache.open_prs` and `cache get open_prs` with zero upstream re-fetch.
+        let calls_before = sb.registry().call_count();
+        let q1 = sb.execute("$cache.open_prs | length").unwrap();
+        assert_eq!(q1.value.as_u64(), Some(rows));
+        assert_eq!(sb.registry().call_count(), calls_before);
+
+        let q2 = sb.execute("cache get open_prs | length").unwrap();
+        assert_eq!(q2.value.as_u64(), Some(rows));
+        assert_eq!(sb.registry().call_count(), calls_before);
+
+        // Add a second key (and verify long preview gets cleanly truncated <= 256 chars).
+        let long_str = "z".repeat(1000);
+        let set2 = sb
+            .execute(&format!("{{note: \"{long_str}\", n: 42}} | cache set alpha_rec"))
+            .unwrap();
+        assert_eq!(set2.value["key"], "alpha_rec");
+        assert_eq!(set2.value["type"], "record");
+        assert_eq!(set2.value["rows"], 1);
+        assert_eq!(set2.audit.session_keys, 2);
+        let p2 = set2.value["preview"].as_str().unwrap();
+        assert!(p2.chars().count() <= SESSION_PREVIEW_MAX_CHARS);
+        assert!(p2.ends_with("..."), "{p2}");
+
+        // Same compiled script reading `$cache.alpha_rec.n` updates after key overwrite (script cache hit + fresh `$cache`).
+        let read_script = "$cache.alpha_rec.n";
+        assert_eq!(sb.execute(read_script).unwrap().json, "42");
+        sb.execute("{note: \"ok\", n: 99} | cache set alpha_rec")
+            .unwrap();
+        assert_eq!(sb.execute(read_script).unwrap().json, "99");
+        assert!(sb.stats().cache_hits >= 1);
+
+        // `cache list` returns sorted table of `{key, type, rows, approx_bytes}`.
+        let listed = sb.execute("cache list").unwrap();
+        let arr = listed.value.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["key"], "alpha_rec");
+        assert_eq!(arr[0]["type"], "record");
+        assert_eq!(arr[1]["key"], "open_prs");
+        assert_eq!(arr[1]["type"], "table");
+
+        // Missing key error lists available keys.
+        let missing_err = sb.execute("cache get nope").unwrap_err().to_string();
+        assert!(missing_err.contains("alpha_rec"), "{missing_err}");
+        assert!(missing_err.contains("open_prs"), "{missing_err}");
+
+        // `cache drop` removes one key.
+        let drop1 = sb.execute("cache drop alpha_rec").unwrap();
+        assert_eq!(drop1.value, serde_json::json!({"dropped": true, "key": "alpha_rec"}));
+        assert_eq!(drop1.audit.session_keys, 1);
+        let drop_again = sb.execute("cache drop alpha_rec").unwrap();
+        assert_eq!(
+            drop_again.value,
+            serde_json::json!({"dropped": false, "key": "alpha_rec"})
+        );
+
+        // `cache clear` empties everything.
+        let cleared = sb.execute("cache clear").unwrap();
+        assert_eq!(cleared.value, serde_json::json!({"cleared": 1}));
+        assert_eq!(cleared.audit.session_keys, 0);
+        assert!(sb.session_keys().is_empty());
+        assert_eq!(sb.session_bytes(), 0);
+        assert_eq!(sb.execute("$cache").unwrap().json, "{}");
+    }
+
+    #[test]
+    fn session_cache_save_and_load_roundtrip_and_perms() {
+        let sb1 = sandbox();
+        sb1.execute("[{id: 1, name: \"alice\"}, {id: 2, name: \"bob\"}] | cache set users")
+            .unwrap();
+        sb1.execute("{count: 2, active: true} | cache set meta")
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "nucage-session-test-{}-{}",
+            std::process::id(),
+            SESSION_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("session.json");
+        sb1.save_session(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "session file must be 0600, got {mode:o}");
+        }
+
+        let sb2 = sandbox();
+        let loaded = sb2.load_session(&path).unwrap();
+        assert_eq!(loaded, 2);
+        assert_eq!(
+            sb2.session_keys(),
+            vec!["meta".to_string(), "users".to_string()]
+        );
+        assert_eq!(sb2.execute("$cache.users | length").unwrap().json, "2");
+        assert_eq!(
+            sb2.execute("cache get users | where id == 2 | first | get name")
+                .unwrap()
+                .json,
+            "\"bob\""
+        );
+        assert_eq!(sb2.execute("$cache.meta.active").unwrap().json, "true");
+
+        // Reject invalid non-object JSON.
+        let bad_path = dir.join("bad.json");
+        fs::write(&bad_path, "[1, 2, 3]").unwrap();
+        assert!(sb2.load_session(&bad_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_cache_memory_cap_and_lru_eviction() {
+        let sb = sandbox();
+
+        // Single entry > 16 MiB must be rejected cleanly without polluting the cache.
+        // 4500 strings of 4096 bytes each ~= 18.4 MiB (> 16 MiB entry cap).
+        let huge_script =
+            "let chunk = (0..256 | each {|_| \"0123456789abcdef\"} | str join); 0..4500 | each {|_| $chunk} | cache set too_big";
+        let err = sb.execute(huge_script).unwrap_err().to_string();
+        assert!(
+            err.contains("16 MiB") || err.contains("memory limit"),
+            "{err}"
+        );
+        assert!(sb.session_keys().is_empty());
+
+        // LRU total byte cap (32 MiB): insert three ~12 MiB entries; touching `k1`
+        // before inserting `k3` must evict `k2` (least recently used) and keep total <= 32 MiB.
+        let big_entry = |key: &str| {
+            format!(
+                "let chunk = (0..256 | each {{|_| \"0123456789abcdef\"}} | str join); 0..3000 | each {{|_| $chunk}} | cache set {key}"
+            )
+        };
+        sb.execute(&big_entry("k1")).unwrap();
+        sb.execute(&big_entry("k2")).unwrap();
+        assert_eq!(sb.session_keys(), vec!["k1".to_string(), "k2".to_string()]);
+        // Touch `k1` so `k2` becomes the LRU entry.
+        let _ = sb.execute("cache get k1 | length").unwrap();
+        sb.execute(&big_entry("k3")).unwrap();
+        assert!(
+            sb.session_bytes() <= SESSION_MAX_TOTAL_BYTES,
+            "total bytes {} exceeded 32 MiB",
+            sb.session_bytes()
+        );
+        let keys = sb.session_keys();
+        assert!(keys.contains(&"k1".to_string()), "touched k1 kept: {keys:?}");
+        assert!(keys.contains(&"k3".to_string()), "new k3 present: {keys:?}");
+        assert!(!keys.contains(&"k2".to_string()), "LRU k2 evicted: {keys:?}");
+
+        sb.execute("cache clear").unwrap();
+
+        // Key count cap (64 keys): inserting 70 keys evicts oldest 6.
+        for i in 0..70 {
+            sb.execute(&format!("{i} | cache set k_{i:02}")).unwrap();
+        }
+        assert_eq!(sb.session_keys().len(), SESSION_MAX_KEYS);
+        assert!(sb.execute("cache get k_00").is_err());
+        assert_eq!(sb.execute("$cache.k_69").unwrap().json, "69");
+    }
+
+    #[test]
+    fn exec_audit_tracks_cpu_time_cache_hits_and_session_keys() {
+        let sb = sandbox();
+
+        // CPU-bound loop must report positive thread CPU time on Linux.
+        let busy = sb
+            .execute("0..20000 | each {|x| $x * 2} | math sum")
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(
+            busy.audit.cpu_time_us > 0,
+            "expected cpu_time_us > 0 on Linux, got {}",
+            busy.audit.cpu_time_us
+        );
+        assert_eq!(busy.audit.cache_hits, 0);
+        assert_eq!(busy.audit.session_keys, 0);
+        let audit_json = serde_json::to_value(&busy.audit).unwrap();
+        assert!(audit_json.get("os_sandbox").is_none());
+
+        // Direct `record_cache_hit()` inside an active AuditSlot increments `cache_hits`.
+        let guard = sb.audit_table.activate(0, 12345);
+        {
+            let _thread = AuditThreadGuard::enter(Some(guard.handle()));
+            record_cache_hit();
+            record_cache_hit();
+        }
+        let snap = guard.snapshot(10, 1, 50, 3, false);
+        assert_eq!(snap.cache_hits, 2);
+        assert_eq!(snap.cpu_time_us, 50);
+        assert_eq!(snap.session_keys, 3);
+        drop(guard);
+
+        // Stale handles after drop become no-ops and next execution resets cache_hits to 0.
+        sb.execute("[1 2] | cache set s1").unwrap();
+        let after = sb.execute("$cache.s1 | length").unwrap();
+        assert_eq!(after.audit.cache_hits, 0);
+        assert_eq!(after.audit.session_keys, 1);
+    }
+
+    #[test]
+    fn http_get_paginate_and_cache_hits_via_with_host_http() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_base = base_url.clone();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let (body, link_header) = if path == "/items?page=1" {
+                    (
+                        r#"[{"id":1},{"id":2}]"#,
+                        Some(format!("<{server_base}/items?page=2>; rel=\"next\"")),
+                    )
+                } else if path == "/items?page=2" {
+                    (
+                        r#"[{"id":3},{"id":4}]"#,
+                        Some(format!("<{server_base}/items?page=3>; rel=\"next\"")),
+                    )
+                } else {
+                    (r#"[{"id":5}]"#, None)
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                if let Some(link) = link_header {
+                    resp.push_str(&format!("Link: {link}\r\n"));
+                }
+                resp.push_str("\r\n");
+                resp.push_str(body);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let registry = Arc::new(ToolRegistry::load(ToolRegistry::default_path()).unwrap());
+        let catalog = Catalog::load(Catalog::default_path()).unwrap();
+        let client = Arc::new(
+            HostHttpClient::new(
+                vec![format!("127.0.0.1:{}", addr.port())],
+                true,
+                Duration::from_secs(5),
+                MAX_UPSTREAM_BYTES,
+                4,
+            )
+            .unwrap()
+            .with_cache_ttl(Some(Duration::from_secs(60))),
+        );
+        let sb = Sandbox::with_host_http(registry, catalog, Some(client), Duration::from_secs(5))
+            .unwrap();
+
+        // First call with --paginate --max-pages 2 fetches pages 1 & 2 (4 items).
+        let script = format!("http get --paginate --max-pages 2 \"{base_url}/items?page=1\"");
+        let out1 = sb.execute(&script).unwrap();
+        assert_eq!(out1.json, "[{\"id\":1},{\"id\":2},{\"id\":3},{\"id\":4}]");
+        assert_eq!(out1.audit.upstream_calls, 2);
+        assert_eq!(out1.audit.cache_hits, 0);
+
+        // Second identical call serves both pages from HTTP cache -> 0 upstream_calls, 2 cache_hits.
+        let out2 = sb.execute(&script).unwrap();
+        assert_eq!(out2.json, out1.json);
+        assert_eq!(out2.audit.upstream_calls, 0);
+        assert_eq!(out2.audit.cache_hits, 2);
+
+        drop(sb);
+        // Wake server thread if it's still waiting on remaining accepts.
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

@@ -545,7 +545,18 @@ impl ToolRegistry {
         openapi_specs: &[String],
         read_only: bool,
     ) -> Result<Option<crate::upstream::UpstreamConfig>> {
-        if upstreams.is_none() && openapi_specs.is_empty() {
+        Self::load_upstream_config_full(upstreams, openapi_specs, &[], read_only, None)
+    }
+
+    pub fn load_upstream_config_full(
+        upstreams: Option<&Path>,
+        openapi_specs: &[String],
+        presets: &[String],
+        read_only: bool,
+        cache_ttl_secs: Option<u64>,
+    ) -> Result<Option<crate::upstream::UpstreamConfig>> {
+        let parsed_presets = crate::presets::parse_preset_names(presets);
+        if upstreams.is_none() && openapi_specs.is_empty() && parsed_presets.is_empty() {
             return Ok(None);
         }
         let mut config = match upstreams {
@@ -562,6 +573,8 @@ impl ToolRegistry {
             }
         }
         config.merge_openapi_specs(openapi_specs, read_only);
+        config.merge_presets(&parsed_presets, cache_ttl_secs)?;
+        config.apply_default_cache_ttl(cache_ttl_secs);
         Ok(Some(config))
     }
 
@@ -576,7 +589,25 @@ impl ToolRegistry {
         read_only: bool,
         suite: Suite,
     ) -> Result<(Self, Catalog)> {
-        let Some(config) = Self::load_upstream_config(upstreams, openapi_specs, read_only)? else {
+        Self::load_with_all_sources(upstreams, openapi_specs, &[], read_only, None, suite)
+    }
+
+    pub fn load_with_all_sources(
+        upstreams: Option<&Path>,
+        openapi_specs: &[String],
+        presets: &[String],
+        read_only: bool,
+        cache_ttl_secs: Option<u64>,
+        suite: Suite,
+    ) -> Result<(Self, Catalog)> {
+        let Some(config) = Self::load_upstream_config_full(
+            upstreams,
+            openapi_specs,
+            presets,
+            read_only,
+            cache_ttl_secs,
+        )?
+        else {
             return Self::load_for_suite(suite, None);
         };
         let connected = crate::upstream::Upstreams::connect_config(config)?;
@@ -2769,6 +2800,8 @@ where: bare column names (where draft == false) or closure (where {|r| $r.x > 1}
 Guards: if ($x | is-empty) { 0 } else { $x | math sum }; optional missing fields: $r.col? | default 0.
 Flags: camelCase query params map to --kebab-case (e.g. numericFilters -> --numeric-filters).
 Multi-key sort-by: chain columns (sort-by name | sort-by count --reverse); no closures.
+Cache: pipe large results to `cache set <key>` (returns schema/preview); reuse across turns via `$cache.<key>`, `cache get <key>`, `cache list`.
+Paginate: pass `--paginate --max-pages N` (default 5, max 20) to `http get` or GET tools to follow Link/cursor pages automatically.
 Filter, aggregate, and select only needed fields in Nu; return final value; no OS commands.";
 
 /// Shared description for the `search_tools` meta-tool.

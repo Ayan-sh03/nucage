@@ -34,6 +34,8 @@ pub struct McpOptions {
     pub timeout: Option<Duration>,
     pub allow_hosts: Vec<String>,
     pub allow_private_net: bool,
+    pub presets: Vec<String>,
+    pub cache_ttl_secs: Option<u64>,
 }
 
 /// Start the rmcp server on stdio and run until the client closes the pipe.
@@ -74,14 +76,33 @@ pub fn serve_with_options(
     read_only: bool,
     options: McpOptions,
 ) -> Result<()> {
-    let (registry, catalog) =
-        ToolRegistry::load_with_sources(upstreams, openapi_specs, read_only, suite)?;
+    let (registry, catalog) = ToolRegistry::load_with_all_sources(
+        upstreams,
+        openapi_specs,
+        &options.presets,
+        read_only,
+        options.cache_ttl_secs,
+        suite,
+    )?;
     let timeout = options.timeout.unwrap_or_else(Sandbox::default_timeout);
-    let sandbox = Arc::new(Sandbox::with_allowed_hosts(
+    let http_client = if options.allow_hosts.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            crate::openapi::HostHttpClient::new(
+                options.allow_hosts.clone(),
+                options.allow_private_net,
+                timeout,
+                crate::upstream::MAX_UPSTREAM_BYTES,
+                crate::openapi::DEFAULT_MAX_CONCURRENCY,
+            )?
+            .with_cache_ttl(options.cache_ttl_secs.map(Duration::from_secs)),
+        ))
+    };
+    let sandbox = Arc::new(Sandbox::with_host_http(
         Arc::new(registry),
         catalog.clone(),
-        options.allow_hosts.clone(),
-        options.allow_private_net,
+        http_client,
         timeout,
     )?);
     let cached_tools = Arc::new(tool_defs(mode, &catalog, &options.allow_hosts));
@@ -190,10 +211,13 @@ impl ServerHandler for NucageServer {
                         Ok(Ok(out)) => {
                             tracing::info!(
                                 upstream_calls = out.audit.upstream_calls,
+                                cache_hits = out.audit.cache_hits,
                                 hosts = ?out.audit.hosts,
                                 response_bytes = out.audit.response_bytes,
                                 output_bytes = out.audit.output_bytes,
                                 elapsed_ms = out.audit.elapsed_ms as u64,
+                                cpu_time_us = out.audit.cpu_time_us,
+                                session_keys = out.audit.session_keys,
                                 truncated = out.audit.truncated,
                                 "execute_nu audit"
                             );
@@ -349,4 +373,58 @@ fn input_schema(tool: &crate::data::ToolDef) -> Map<String, Value> {
     .as_object()
     .cloned()
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_nu_tool_defs_mention_cache_and_pagination() {
+        let catalog = Catalog::load(Catalog::default_path()).unwrap();
+        let tools = tool_defs(McpMode::Nu, &catalog, &["api.example.com".to_string()]);
+        assert_eq!(tools.len(), 2);
+        let exec_tool = tools.iter().find(|t| t.name == "execute_nu").unwrap();
+        let desc = exec_tool.description.as_deref().unwrap_or("");
+        assert!(desc.contains("cache set"), "{desc}");
+        assert!(desc.contains("$cache"), "{desc}");
+        assert!(desc.contains("--paginate"), "{desc}");
+        assert!(desc.contains("api.example.com"), "{desc}");
+    }
+
+    #[test]
+    fn mcp_server_sandbox_persists_session_cache_across_turns() {
+        let registry = Arc::new(ToolRegistry::load(ToolRegistry::default_path()).unwrap());
+        let catalog = Catalog::load(Catalog::default_path()).unwrap();
+        let sandbox = Arc::new(Sandbox::new(registry, catalog.clone()).unwrap());
+        let server = NucageServer {
+            mode: McpMode::Nu,
+            catalog: Arc::new(catalog.clone()),
+            cached_tools: Arc::new(tool_defs(McpMode::Nu, &catalog, &[])),
+            sandbox: sandbox.clone(),
+            timeout: Sandbox::default_timeout(),
+        };
+
+        // Turn 1: stash rows in session cache via the shared Arc<Sandbox>.
+        let turn1 = server
+            .sandbox
+            .execute_with_options(
+                "github list-prs --repo \"acme/api\" --state open | cache set open_prs",
+                ExecOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(turn1.value["key"], "open_prs");
+        assert!(turn1.value["rows"].as_u64().unwrap() > 0);
+        assert_eq!(turn1.audit.session_keys, 1);
+
+        // Turn 2: query `$cache.open_prs` on the same MCP server Sandbox with zero re-fetch.
+        let calls_before = server.sandbox.registry().call_count();
+        let turn2 = server
+            .sandbox
+            .execute_with_options("$cache.open_prs | length", ExecOptions::default())
+            .unwrap();
+        assert_eq!(server.sandbox.registry().call_count(), calls_before);
+        assert_eq!(turn2.value.as_u64(), turn1.value["rows"].as_u64());
+        assert_eq!(turn2.audit.session_keys, 1);
+    }
 }
