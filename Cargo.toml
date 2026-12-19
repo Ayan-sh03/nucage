@@ -44,6 +44,9 @@ nu-protocol = { version = "0.110.0", default-features = false }
 nu-cmd-lang = { version = "0.110.0", default-features = false }
 nu-command = { version = "0.110.0", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [profile.dev]
 opt-level = 1
 

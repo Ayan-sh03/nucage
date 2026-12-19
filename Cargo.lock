@@ -2320,6 +2320,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "libc",
  "miette",
  "nu-cmd-lang",
  "nu-command",
