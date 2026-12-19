@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use nucage::data::{ToolDef, ToolParam};
 use nucage::{
-    search_catalog, Catalog, ExecOptions, Sandbox, SpecValidationReport, Suite, ToolRegistry,
-    MAX_UPSTREAM_BYTES,
+    list_presets, search_catalog, Catalog, ExecOptions, HostHttpClient, OsSandboxConfig,
+    OsSandboxMode, Sandbox, SpecValidationReport, Suite, ToolRegistry, MAX_UPSTREAM_BYTES,
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::fs;
@@ -16,7 +16,7 @@ use std::time::Duration;
 #[command(
     name = "nucage",
     about = "Sandboxed Nushell Code Mode runtime + benchmark",
-    after_help = "Quick examples:\n  # Zero-config read-only REST (no OpenAPI spec needed):\n  nucage exec --allow-host api.openalex.org --timeout-secs 20 --audit \\\n    --script 'http get \"https://api.openalex.org/works?per-page=3\" | get results | select title cited_by_count'\n\n  # Preload local files safely as read-only $inputs.<name> (open stays blocked):\n  nucage exec --input data=@report.json --script '$inputs.data | first'\n\n  # OpenAPI (JSON/YAML) or lightweight \"type\": \"rest\" config:\n  nucage tools --openapi petstore.yaml --validate\n  nucage tools --upstreams examples/openapi-upstreams.json --example\n  nucage mcp --mode nu --upstreams examples/upstreams.json\n\nTips: `first` returns 1 record, `first N` returns a list of N; `par-each` defaults to 16 I/O threads."
+    after_help = "Quick examples:\n  # Built-in zero-config presets (github, hn, openalex, wikipedia, crates, pypi, npm):\n  nucage tools --list-presets\n  nucage exec --preset hn --cache-ttl 300 --audit --script 'hn search --query rust --hits-per-page 3 | get hits | select title points'\n\n  # Zero-config read-only REST + auto-pagination + stateful $cache:\n  nucage exec --allow-host api.openalex.org --cache-ttl 300 --session /tmp/s.json \\\n    --script 'http get \"https://api.openalex.org/works?per-page=3\" | get results | cache set papers'\n  nucage exec --session /tmp/s.json --os-sandbox strict --script '$cache.papers | select title cited_by_count'\n\n  # Preload local files safely as read-only $inputs.<name> (open stays blocked):\n  nucage exec --input data=@report.json --script '$inputs.data | first'\n\n  # OpenAPI (JSON/YAML) or lightweight \"type\": \"rest\" config:\n  nucage tools --openapi petstore.yaml --validate\n  nucage mcp --mode nu --preset github,hn --cache-ttl 300\n\nTips: `first` returns 1 record, `first N` returns a list of N; `par-each` defaults to 16 I/O threads."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,15 +63,27 @@ enum Cmd {
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
+        /// Built-in zero-config REST API presets (repeatable or comma-separated: github,hn,openalex,wikipedia,crates,pypi,npm).
+        #[arg(long = "preset", value_name = "NAME")]
+        presets: Vec<String>,
         /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
         /// Execution timeout in seconds (falls back to NUCAGE_TIMEOUT_SECS, then default 10s).
         #[arg(long)]
         timeout_secs: Option<u64>,
+        /// HTTP GET response cache TTL in seconds (in-memory + public disk cache).
+        #[arg(long)]
+        cache_ttl: Option<u64>,
         /// Preload host data into read-only `$inputs.<name>` (`name=@path` or `name=value`, repeatable).
         #[arg(long = "input", value_name = "SPEC")]
         inputs: Vec<String>,
+        /// Persist/load in-sandbox `$cache` across CLI invocations (host-side, 0600 perms).
+        #[arg(long)]
+        session: Option<PathBuf>,
+        /// Linux kernel OS sandbox mode (`auto`, `strict`, or `off`; Landlock + seccomp-bpf).
+        #[arg(long, default_value = "auto")]
+        os_sandbox: String,
         /// Allow read-only `http get` to this hostname (repeatable; disabled by default).
         #[arg(long = "allow-host", value_name = "HOST")]
         allow_hosts: Vec<String>,
@@ -84,7 +96,7 @@ enum Cmd {
     },
     /// Show the upstream tool catalog, optionally filtered by query.
     #[command(
-        after_help = "Examples:\n  nucage tools --upstreams upstreams.json --validate\n  nucage tools --openapi petstore.yaml --example\n  nucage tools pr --upstreams upstreams.json\n\nUpstreams JSON supports \"type\": \"stdio\", \"http\" (MCP), \"openapi\" (JSON/YAML), and lightweight \"rest\" shorthand."
+        after_help = "Examples:\n  nucage tools --list-presets\n  nucage tools --preset github,hn\n  nucage tools --upstreams upstreams.json --validate\n  nucage tools --openapi petstore.yaml --example\n  nucage tools pr --upstreams upstreams.json\n\nUpstreams JSON supports \"type\": \"stdio\", \"http\" (MCP), \"openapi\" (JSON/YAML), and lightweight \"rest\" shorthand."
     )]
     Tools {
         #[arg(default_value = "")]
@@ -98,6 +110,12 @@ enum Cmd {
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
+        /// Built-in zero-config REST API presets (repeatable or comma-separated).
+        #[arg(long = "preset", value_name = "NAME")]
+        presets: Vec<String>,
+        /// List all built-in zero-config REST API presets and exit.
+        #[arg(long, conflicts_with_all = ["validate", "example"])]
+        list_presets: bool,
         /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
@@ -110,7 +128,7 @@ enum Cmd {
     },
     /// Serve the tools over MCP stdio.
     #[command(
-        after_help = "Examples:\n  nucage mcp --mode nu --upstreams examples/upstreams.json\n  nucage mcp --mode nu --openapi petstore.yaml --timeout-secs 20\n  nucage mcp --mode nu --allow-host api.github.com"
+        after_help = "Examples:\n  nucage mcp --mode nu --upstreams examples/upstreams.json\n  nucage mcp --mode nu --preset github,hn --cache-ttl 300\n  nucage mcp --mode nu --openapi petstore.yaml --timeout-secs 20\n  nucage mcp --mode nu --allow-host api.github.com"
     )]
     Mcp {
         /// `direct` exposes all tools; `nu` exposes search_tools + execute_nu.
@@ -125,12 +143,18 @@ enum Cmd {
         /// OpenAPI 3.0/3.1 spec path or URL (repeatable; supports `name=spec`).
         #[arg(long = "openapi", value_name = "SPEC")]
         openapi: Vec<String>,
+        /// Built-in zero-config REST API presets (repeatable or comma-separated).
+        #[arg(long = "preset", value_name = "NAME")]
+        presets: Vec<String>,
         /// Allow mutating OpenAPI/REST methods (POST/PUT/PATCH/DELETE); default is read-only (GET/HEAD).
         #[arg(long)]
         allow_writes: bool,
         /// Execution timeout in seconds (falls back to NUCAGE_TIMEOUT_SECS, then default 10s).
         #[arg(long)]
         timeout_secs: Option<u64>,
+        /// HTTP GET response cache TTL in seconds (in-memory + public disk cache).
+        #[arg(long)]
+        cache_ttl: Option<u64>,
         /// Allow read-only `http get` to this hostname (repeatable; disabled by default).
         #[arg(long = "allow-host", value_name = "HOST")]
         allow_hosts: Vec<String>,
@@ -272,9 +296,13 @@ fn main() -> Result<()> {
             suite,
             upstreams,
             openapi,
+            presets,
             allow_writes,
             timeout_secs,
+            cache_ttl,
             inputs,
+            session,
+            os_sandbox,
             allow_hosts,
             allow_private_net,
             audit,
@@ -291,21 +319,88 @@ fn main() -> Result<()> {
             };
 
             let timeout = resolve_timeout(timeout_secs)?;
+            let os_mode = OsSandboxMode::parse(&os_sandbox)?;
             let parsed_inputs = parse_input_specs(&inputs)?;
             let suite = Suite::parse(&suite)?;
-            let (registry, catalog) = ToolRegistry::load_with_sources(
+            let has_network_sources = upstreams.is_some()
+                || !openapi.is_empty()
+                || !presets.is_empty()
+                || !allow_hosts.is_empty();
+            let (registry, catalog) = ToolRegistry::load_with_all_sources(
                 upstreams.as_deref(),
                 &openapi,
+                &presets,
                 !allow_writes,
+                cache_ttl,
                 suite,
             )?;
-            let sandbox = Sandbox::with_allowed_hosts(
+            let http_client = if allow_hosts.is_empty() {
+                None
+            } else {
+                Some(Arc::new(
+                    HostHttpClient::new(
+                        allow_hosts,
+                        allow_private_net,
+                        timeout,
+                        MAX_UPSTREAM_BYTES,
+                        nucage::openapi::DEFAULT_MAX_CONCURRENCY,
+                    )?
+                    .with_cache_ttl(cache_ttl.map(Duration::from_secs)),
+                ))
+            };
+            let sandbox = Sandbox::with_host_http(
                 Arc::new(registry),
                 catalog,
-                allow_hosts,
-                allow_private_net,
+                http_client,
                 timeout,
             )?;
+
+            // Load and pre-open `--session` BEFORE OS sandbox lockdown so Landlock can
+            // deny 100% of new `open()` syscalls while still persisting `$cache` via fd.
+            let mut session_file: Option<fs::File> = None;
+            if let Some(session_path) = session.as_deref() {
+                if session_path.exists() {
+                    sandbox
+                        .load_session(session_path)
+                        .with_context(|| format!("loading session {}", session_path.display()))?;
+                }
+                if let Some(parent) = session_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true).write(true).create(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                let f = opts.open(session_path).with_context(|| {
+                    format!("opening session file {}", session_path.display())
+                })?;
+                session_file = Some(f);
+            }
+
+            // If HTTP disk cache is requested in `auto` mode, pre-create only the cache dir
+            // and scope Landlock rw strictly to it; `strict` permits zero writes anywhere.
+            let cache_rw_dir = if cache_ttl.is_some() && os_mode == OsSandboxMode::Auto {
+                let dir = nucage::openapi::default_http_cache_dir();
+                let _ = fs::create_dir_all(&dir);
+                Some(dir)
+            } else {
+                None
+            };
+
+            nucage::os_sandbox::apply_with_rw_dir(
+                &OsSandboxConfig {
+                    mode: os_mode,
+                    allow_network: has_network_sources,
+                },
+                cache_rw_dir.as_deref(),
+            )?;
+
             let exec_res = sandbox.execute_with_options(
                 &script,
                 ExecOptions {
@@ -313,6 +408,13 @@ fn main() -> Result<()> {
                     inputs: parsed_inputs,
                 },
             );
+            if exec_res.is_ok() {
+                if let Some(mut f) = session_file {
+                    sandbox
+                        .save_session_to_file(&mut f)
+                        .context("saving session file")?;
+                }
+            }
             drop(sandbox);
             match exec_res {
                 Ok(out) => {
@@ -332,16 +434,24 @@ fn main() -> Result<()> {
             suite,
             upstreams,
             openapi,
+            presets,
+            list_presets: show_presets,
             allow_writes,
             validate,
             example,
         } => {
+            if show_presets {
+                println!("{}", serde_json::to_string_pretty(&list_presets())?);
+                return Ok(());
+            }
             let suite = Suite::parse(&suite)?;
             if validate {
-                let report = match ToolRegistry::load_upstream_config(
+                let report = match ToolRegistry::load_upstream_config_full(
                     upstreams.as_deref(),
                     &openapi,
+                    &presets,
                     !allow_writes,
+                    None,
                 )? {
                     Some(config) => nucage::Upstreams::validate_config(&config),
                     None => {
@@ -360,10 +470,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let (_registry, catalog) = ToolRegistry::load_with_sources(
+            let (_registry, catalog) = ToolRegistry::load_with_all_sources(
                 upstreams.as_deref(),
                 &openapi,
+                &presets,
                 !allow_writes,
+                None,
                 suite,
             )?;
             if example {
@@ -380,8 +492,10 @@ fn main() -> Result<()> {
             suite,
             upstreams,
             openapi,
+            presets,
             allow_writes,
             timeout_secs,
+            cache_ttl,
             allow_hosts,
             allow_private_net,
         } => {
@@ -402,6 +516,8 @@ fn main() -> Result<()> {
                     timeout,
                     allow_hosts,
                     allow_private_net,
+                    presets,
+                    cache_ttl_secs: cache_ttl,
                 },
             )?;
         }

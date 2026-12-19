@@ -56,6 +56,39 @@ impl UpstreamConfig {
             );
         }
     }
+
+    /// Merge built-in zero-config REST API presets (`--preset github,hn,...`).
+    pub fn merge_presets(&mut self, presets: &[String], cache_ttl_secs: Option<u64>) -> Result<()> {
+        for raw_name in crate::presets::parse_preset_names(presets) {
+            let (base_name, cfg) = crate::presets::build_preset(&raw_name, cache_ttl_secs)?;
+            let mut name = base_name.clone();
+            let mut suffix = 2usize;
+            while self.servers.contains_key(&name) {
+                name = format!("{base_name}_{suffix}");
+                suffix += 1;
+            }
+            self.servers.insert(name, ServerConfig::Rest(cfg));
+        }
+        Ok(())
+    }
+
+    /// Apply a default HTTP response cache TTL to OpenAPI/REST servers that did not specify one.
+    pub fn apply_default_cache_ttl(&mut self, cache_ttl_secs: Option<u64>) {
+        let Some(ttl) = cache_ttl_secs else {
+            return;
+        };
+        for server in self.servers.values_mut() {
+            match server {
+                ServerConfig::OpenApi(cfg) if cfg.cache_ttl_secs.is_none() => {
+                    cfg.cache_ttl_secs = Some(ttl);
+                }
+                ServerConfig::Rest(cfg) if cfg.cache_ttl_secs.is_none() => {
+                    cfg.cache_ttl_secs = Some(ttl);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -497,6 +530,7 @@ impl Upstreams {
                                         host: audit_host,
                                         response_bytes: bytes,
                                     }),
+                                    0usize,
                                 )
                             }
                             Ok(Err(e)) => (
@@ -507,6 +541,7 @@ impl Upstreams {
                                     host: audit_host,
                                     response_bytes: 0,
                                 }),
+                                0usize,
                             ),
                             Err(_) => (
                                 Err(format!(
@@ -514,6 +549,7 @@ impl Upstreams {
                                     format_duration(timeout)
                                 )),
                                 None,
+                                0usize,
                             ),
                         };
                     let _ = tx.send(outcome);
@@ -535,6 +571,7 @@ impl Upstreams {
                                 format_duration(timeout)
                             )),
                             None,
+                            0usize,
                         ),
                     };
                     let _ = tx.send(outcome);
@@ -544,12 +581,15 @@ impl Upstreams {
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
         match rx.recv_timeout(outer_timeout) {
-            Ok((outcome, audit)) => {
+            Ok((outcome, audit, cache_hits)) => {
                 if let Some(meta) = audit {
                     crate::sandbox::record_upstream_audit(
                         meta.host.as_deref(),
                         meta.response_bytes,
                     );
+                }
+                for _ in 0..cache_hits {
+                    crate::sandbox::record_cache_hit();
                 }
                 outcome
             }
@@ -628,6 +668,7 @@ impl Upstreams {
                                         host: audit_host,
                                         response_bytes: bytes,
                                     }),
+                                    0usize,
                                 )
                             }
                             Ok(Err(e)) => (
@@ -638,6 +679,7 @@ impl Upstreams {
                                     host: audit_host,
                                     response_bytes: 0,
                                 }),
+                                0usize,
                             ),
                             Err(_) => (
                                 Err(format!(
@@ -645,6 +687,7 @@ impl Upstreams {
                                     format_duration(timeout)
                                 )),
                                 None,
+                                0usize,
                             ),
                         };
                     let _ = tx.send(outcome);
@@ -659,22 +702,23 @@ impl Upstreams {
                     )
                     .await
                     {
-                        Ok((Ok(OpenApiResponse::Empty), audit)) => {
-                            (Ok(RawUpstreamOutcome::Empty), audit)
+                        Ok((Ok(OpenApiResponse::Empty), audit, cache_hits)) => {
+                            (Ok(RawUpstreamOutcome::Empty), audit, cache_hits)
                         }
-                        Ok((Ok(OpenApiResponse::JsonBytes(bytes)), audit)) => {
-                            (Ok(RawUpstreamOutcome::JsonBytes(bytes)), audit)
+                        Ok((Ok(OpenApiResponse::JsonBytes(bytes)), audit, cache_hits)) => {
+                            (Ok(RawUpstreamOutcome::JsonBytes(bytes)), audit, cache_hits)
                         }
-                        Ok((Ok(OpenApiResponse::Text(text)), audit)) => {
-                            (Ok(RawUpstreamOutcome::Text(text)), audit)
+                        Ok((Ok(OpenApiResponse::Text(text)), audit, cache_hits)) => {
+                            (Ok(RawUpstreamOutcome::Text(text)), audit, cache_hits)
                         }
-                        Ok((Err(err), audit)) => (Err(err), audit),
+                        Ok((Err(err), audit, cache_hits)) => (Err(err), audit, cache_hits),
                         Err(_) => (
                             Err(format!(
                                 "upstream `{server_name}` tool `{tool_name}` timed out after {}",
                                 format_duration(timeout)
                             )),
                             None,
+                            0usize,
                         ),
                     };
                     let _ = tx.send(outcome);
@@ -683,8 +727,8 @@ impl Upstreams {
         };
 
         let outer_timeout = timeout.saturating_add(Duration::from_millis(500));
-        let (raw_res, audit) = match rx.recv_timeout(outer_timeout) {
-            Ok(pair) => pair,
+        let (raw_res, audit, cache_hits) = match rx.recv_timeout(outer_timeout) {
+            Ok(triple) => triple,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 handle.abort();
                 return Err(format!(
@@ -704,6 +748,9 @@ impl Upstreams {
 
         if let Some(meta) = audit {
             crate::sandbox::record_upstream_audit(meta.host.as_deref(), meta.response_bytes);
+        }
+        for _ in 0..cache_hits {
+            crate::sandbox::record_cache_hit();
         }
         let raw_outcome = raw_res?;
 
